@@ -36,6 +36,15 @@ public:
     std::vector<uint8_t> read(uint64_t addr, size_t n) const;
     bool readInto(uint64_t addr, void* buf, size_t n) const;
 
+    // Batched read: each request reads `len` bytes at `addr` into `dst`. Returns
+    // one flag per request (true = fully read). On Linux this goes through
+    // process_vm_readv, so thousands of small reads cost a handful of syscalls.
+    struct ReadReq { uint64_t addr; void* dst; size_t len; };
+    std::vector<bool> readMany(const std::vector<ReadReq>& reqs) const;
+
+    // Re-read the process's memory map (regions come and go as the heap grows).
+    bool refreshRegions() { return loadMaps(); }
+
     // Write n bytes. Returns true only on full successful write.
     bool write(uint64_t addr, const void* buf, size_t n);
 

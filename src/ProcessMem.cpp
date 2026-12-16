@@ -146,6 +146,13 @@ bool ProcessMem::readInto(uint64_t addr, void* buf, size_t n) const {
     return got == n;
 }
 
+std::vector<bool> ProcessMem::readMany(const std::vector<ReadReq>& reqs) const {
+    std::vector<bool> ok(reqs.size(), false);
+    for (size_t i = 0; i < reqs.size(); ++i)
+        ok[i] = readInto(reqs[i].addr, reqs[i].dst, reqs[i].len);
+    return ok;
+}
+
 bool ProcessMem::write(uint64_t addr, const void* buf, size_t n) {
     SIZE_T wrote = 0;
     if (!WriteProcessMemory(winHandleOf(0).h, (LPVOID)addr, buf, n, &wrote)) {
@@ -162,6 +169,7 @@ bool ProcessMem::write(uint64_t addr, const void* buf, size_t n) {
 #include <fcntl.h>
 #include <fstream>
 #include <regex>
+#include <algorithm>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -262,6 +270,36 @@ std::vector<uint8_t> ProcessMem::read(uint64_t addr, size_t n) const {
 bool ProcessMem::readInto(uint64_t addr, void* buf, size_t n) const {
     ssize_t got = ::pread(fd_, buf, n, (off_t)addr);
     return got == (ssize_t)n;
+}
+
+std::vector<bool> ProcessMem::readMany(const std::vector<ReadReq>& reqs) const {
+    std::vector<bool> ok(reqs.size(), false);
+    constexpr size_t kBatch = 1024;  // IOV_MAX on Linux
+    std::vector<struct iovec> local, remote;
+    for (size_t base = 0; base < reqs.size(); base += kBatch) {
+        size_t n = std::min(kBatch, reqs.size() - base);
+        local.resize(n);
+        remote.resize(n);
+        size_t want = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& r = reqs[base + i];
+            local[i] = { r.dst, r.len };
+            remote[i] = { reinterpret_cast<void*>(r.addr), r.len };
+            want += r.len;
+        }
+        ssize_t got = ::process_vm_readv(pid_, local.data(), n, remote.data(), n, 0);
+        if (got == (ssize_t)want) {
+            for (size_t i = 0; i < n; ++i) ok[base + i] = true;
+            continue;
+        }
+        // Partial transfer stops at the first unreadable request (or the call
+        // is not allowed at all): fall back to one read per request.
+        for (size_t i = 0; i < n; ++i) {
+            const auto& r = reqs[base + i];
+            ok[base + i] = readInto(r.addr, r.dst, r.len);
+        }
+    }
+    return ok;
 }
 
 bool ProcessMem::write(uint64_t addr, const void* buf, size_t n) {
