@@ -403,5 +403,8 @@ int main(int argc, char** argv) {
 
     MainWindow w;
     w.show();
+    // --attach: attach to the running game right away, as if Attach was clicked.
+    if (app.arguments().contains("--attach"))
+        QMetaObject::invokeMethod(&w, "onAttachClicked", Qt::QueuedConnection);
     return app.exec();
 }

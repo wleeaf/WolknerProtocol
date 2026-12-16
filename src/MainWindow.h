@@ -29,14 +29,16 @@ class HeroCell : public QWidget {
 public:
     HeroCell(const QString& label, bool magenta, QWidget* parent = nullptr);
 
-    // Bind this cell to a variable by its dict-entry value-slot address.
-    // Pass 0 to "unbind".
-    void bind(ProcessMem* mem, uint64_t valueSlotAddr);
+    // Bind this cell to a variable by name. An empty name unbinds it. The cell
+    // reads through the Scanner, which keeps the name tied to the game's live
+    // Lua table, so the binding survives turn changes.
+    void bind(Scanner* scanner, const std::string& name);
     void refresh();
     void setLabel(const QString& text);
 
 signals:
-    void valueWritten();
+    // The user typed a new value; MainWindow writes it.
+    void editRequested(const QString& name, const QString& text);
 
 protected:
     void mouseDoubleClickEvent(QMouseEvent* e) override;
@@ -46,14 +48,14 @@ private:
     void enterEdit();
     void commitEdit();
     void cancelEdit();
-    QString fmtDouble(double d) const;
 
     QStackedLayout* stack_;
     QLabel* labelText_;
     QLabel* valueLabel_;
     QLineEdit* valueEdit_;
-    ProcessMem* mem_ = nullptr;
-    uint64_t valueSlotAddr_ = 0;  // 0 = unbound
+    Scanner* scanner_ = nullptr;
+    std::string name_;            // empty = unbound
+    bool committing_ = false;     // Enter and the focus-out it causes commit once
     bool magenta_;
 };
 
@@ -74,6 +76,7 @@ private slots:
     void onFilterChanged(const QString& text);
     void onCellChanged(int row, int column);
     void onScanFinished();
+    void onPollFinished();
     void onSetSordland();
     void onSetRizia();
 
@@ -82,15 +85,20 @@ private:
     void populateTable();
     void startEnumeration();
     void setStatus(const QString& msg);
-    void runEnumerateAsync();
+    void runLocateAsync();
+    void pollAsync();
+    void applyValues();
+    bool writeVariable(const QString& name, const QString& text);
     void updateHeroStrip();
     void applyCampaignMode();
     void detectCampaignMode();
 
     ProcessMem mem_;
     Scanner* scanner_ = nullptr;
-    uint64_t luaNumberTypePtr_ = 0;
-    std::unordered_map<std::string, VariableEntry> variables_;
+    uint64_t shownGeneration_ = 0;
+    // Value cells by variable name. Items keep their identity when the table
+    // is sorted, so live updates find them wherever they are.
+    std::unordered_map<std::string, QTableWidgetItem*> valueItems_;
     CampaignMode mode_ = CampaignMode::Sordland;
 
     QTableWidget* table_ = nullptr;
@@ -119,7 +127,9 @@ private:
     QLabel* divBefore2_ = nullptr;
     QLabel* divBefore3_ = nullptr;
 
-    QFutureWatcher<void> scanWatcher_;
+    QFutureWatcher<bool> scanWatcher_;
+    QFutureWatcher<int> pollWatcher_;
+    QString lastEventShown_;
     bool suppressCellEvent_ = false;
-    bool firstScanDone_ = false;
+    bool modePinned_ = false;   // the user picked Sordland/Rizia; stop auto-detecting
 };

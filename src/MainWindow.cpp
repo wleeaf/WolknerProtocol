@@ -74,9 +74,9 @@ HeroCell::HeroCell(const QString& label, bool magenta, QWidget* parent)
     setMinimumWidth(170);
 }
 
-void HeroCell::bind(ProcessMem* mem, uint64_t valueSlotAddr) {
-    mem_ = mem;
-    valueSlotAddr_ = valueSlotAddr;
+void HeroCell::bind(Scanner* scanner, const std::string& name) {
+    scanner_ = scanner;
+    name_ = name;
     refresh();
 }
 
@@ -84,40 +84,19 @@ void HeroCell::setLabel(const QString& text) {
     labelText_->setText(text);
 }
 
-// Two-hop read: value slot → current LuaNumber → double.
-static bool readVariableValue(const ProcessMem* mem, uint64_t valueSlotAddr, double& out) {
-    if (!mem || valueSlotAddr == 0) return false;
-    uint64_t luaPtr = 0;
-    if (!mem->readInto(valueSlotAddr, &luaPtr, 8)) return false;
-    if (luaPtr < 0x10000) return false;
-    return mem->readInto(luaPtr + 16, &out, 8);
-}
-
-static bool writeVariableValue(ProcessMem* mem, uint64_t valueSlotAddr, double v) {
-    if (!mem || valueSlotAddr == 0) return false;
-    uint64_t luaPtr = 0;
-    if (!mem->readInto(valueSlotAddr, &luaPtr, 8)) return false;
-    if (luaPtr < 0x10000) return false;
-    return mem->write(luaPtr + 16, &v, 8);
-}
-
 void HeroCell::refresh() {
-    double d = 0.0;
-    if (!readVariableValue(mem_, valueSlotAddr_, d)) {
+    if (stack_->currentWidget() == valueEdit_) return;  // don't clobber typing
+    std::optional<VarValue> v;
+    if (scanner_ && !name_.empty()) v = scanner_->value(name_);
+    if (!v || (v->type != VarType::Number && v->type != VarType::Bool)) {
         valueLabel_->setText("—");
         return;
     }
-    valueLabel_->setText(fmtDouble(d));
-}
-
-QString HeroCell::fmtDouble(double d) const {
-    if (d != d) return "—";
-    if (d == std::trunc(d)) return QString::number((long long)d);
-    return QString::number(d);
+    valueLabel_->setText(QString::fromStdString(Scanner::formatValue(*v)));
 }
 
 void HeroCell::mouseDoubleClickEvent(QMouseEvent* /*e*/) {
-    if (!mem_ || valueSlotAddr_ == 0) return;
+    if (!scanner_ || name_.empty()) return;
     enterEdit();
 }
 
@@ -129,21 +108,22 @@ void HeroCell::enterEdit() {
 }
 
 void HeroCell::commitEdit() {
-    bool ok = false;
-    double v = valueEdit_->text().toDouble(&ok);
-    if (!ok || !mem_ || valueSlotAddr_ == 0) {
-        cancelEdit();
+    if (committing_ || stack_->currentWidget() != valueEdit_) return;
+    committing_ = true;
+    QString text = valueEdit_->text().trimmed();
+    stack_->setCurrentWidget(valueLabel_);
+    committing_ = false;
+    if (text.isEmpty() || !scanner_ || name_.empty()) {
+        refresh();
         return;
     }
-    writeVariableValue(mem_, valueSlotAddr_, v);
+    emit editRequested(QString::fromStdString(name_), text);
     refresh();
-    stack_->setCurrentWidget(valueLabel_);
-    emit valueWritten();
 }
 
 void HeroCell::cancelEdit() {
-    refresh();
     stack_->setCurrentWidget(valueLabel_);
+    refresh();
 }
 
 bool HeroCell::eventFilter(QObject* watched, QEvent* event) {
@@ -322,8 +302,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     modeIndicator->lower();
     wireModeToggleIndicator(modeHost, sordlandBtn_, riziaBtn_, modeIndicator);
     headerLayout->addWidget(modeHost, 0, Qt::AlignVCenter);
-    connect(sordlandBtn_, &QPushButton::clicked, this, &MainWindow::onSetSordland);
-    connect(riziaBtn_,    &QPushButton::clicked, this, &MainWindow::onSetRizia);
+    // A click pins the choice; until then the strip follows the campaign the
+    // game is playing (detectCampaignMode).
+    connect(sordlandBtn_, &QPushButton::clicked, this, [this]{ modePinned_ = true; onSetSordland(); });
+    connect(riziaBtn_,    &QPushButton::clicked, this, [this]{ modePinned_ = true; onSetRizia(); });
 
     headerLayout->addSpacing(14);
 
@@ -392,25 +374,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     heroLayout->addStretch();
     bodyLayout->addWidget(heroCard);
 
-    auto refreshOnEdit = [this]{
-        updateHeroStrip();
-        for (int r = 0; r < table_->rowCount(); ++r) {
-            auto* nameItem = table_->item(r, 0);
-            auto* valItem = table_->item(r, 1);
-            if (!nameItem || !valItem) continue;
-            uint64_t slot = nameItem->data(Qt::UserRole).toULongLong();
-            double cur = 0.0;
-            if (readVariableValue(&mem_, slot, cur)) {
-                suppressCellEvent_ = true;
-                valItem->setText((cur == std::trunc(cur)) ? QString::number((long long)cur) : QString::number(cur));
-                suppressCellEvent_ = false;
-            }
-        }
-    };
-    connect(heroSlot0_, &HeroCell::valueWritten, this, refreshOnEdit);
-    connect(heroSlot1_, &HeroCell::valueWritten, this, refreshOnEdit);
-    connect(heroSlot2_, &HeroCell::valueWritten, this, refreshOnEdit);
-    connect(heroSlot3_, &HeroCell::valueWritten, this, refreshOnEdit);
+    for (auto* cell : { heroSlot0_, heroSlot1_, heroSlot2_, heroSlot3_ }) {
+        connect(cell, &HeroCell::editRequested, this,
+                [this](const QString& name, const QString& text) { writeVariable(name, text); });
+    }
 
     // Toolbar
     auto* topBar = new QHBoxLayout();
@@ -490,51 +457,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     statusBar()->addWidget(statusLabel_, 1);
     statusBar()->setSizeGripEnabled(false);
 
-    // === Live polling timer (1 Hz) — refreshes hero strip + entire table ===
+    // === Live polling (1 Hz) ===
+    // The Scanner re-checks its anchors and reads every value on a worker
+    // thread; the table and the hero strip update when it's done, so the UI
+    // never waits on the game's memory.
     auto* livePoll = new QTimer(this);
     livePoll->setInterval(1000);
-    connect(livePoll, &QTimer::timeout, this, [this]{
-        if (!mem_.isAttached()) return;
-
-        // Hero strip cells (skips ones whose inline editor is open).
-        for (auto* c : { heroSlot0_, heroSlot1_, heroSlot2_, heroSlot3_ }) {
-            if (c->isVisible()) c->refresh();
-        }
-
-        // Table — read each row's value from memory and update the cell text.
-        // Skip the cell that's currently being edited so we don't clobber the
-        // user's typing. Detect editing by whether the focused widget is a
-        // QLineEdit that's a descendant of the table's viewport.
-        QTableWidgetItem* editing = nullptr;
-        if (auto* fw = QApplication::focusWidget()) {
-            if (qobject_cast<QLineEdit*>(fw)) {
-                QWidget* p = fw->parentWidget();
-                while (p) {
-                    if (p == table_->viewport() || p == table_) {
-                        editing = table_->currentItem();
-                        break;
-                    }
-                    p = p->parentWidget();
-                }
-            }
-        }
-        // Sorting is OFF by default — rows hold their position. Just rewrite
-        // the cell text in place; positions don't change.
-        suppressCellEvent_ = true;
-        for (int r = 0; r < table_->rowCount(); ++r) {
-            auto* nameItem = table_->item(r, 0);
-            auto* valItem  = table_->item(r, 1);
-            if (!nameItem || !valItem || valItem == editing) continue;
-            uint64_t slot = nameItem->data(Qt::UserRole).toULongLong();
-            double cur = 0.0;
-            if (!readVariableValue(&mem_, slot, cur)) continue;
-            QString shown = (cur == std::trunc(cur))
-                ? QString::number((long long)cur)
-                : QString::number(cur);
-            if (valItem->text() != shown) valItem->setText(shown);
-        }
-        suppressCellEvent_ = false;
-    });
+    connect(livePoll, &QTimer::timeout, this, &MainWindow::pollAsync);
     livePoll->start();
 
     // === Window fade-in animation on launch ===
@@ -560,15 +489,36 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(refreshBtn_, &QPushButton::clicked, this, &MainWindow::onRefreshClicked);
     connect(filter_, &QLineEdit::textChanged, this, &MainWindow::onFilterChanged);
     connect(table_, &QTableWidget::cellChanged, this, &MainWindow::onCellChanged);
-    connect(&scanWatcher_, &QFutureWatcher<void>::finished, this, &MainWindow::onScanFinished);
+    connect(&scanWatcher_, &QFutureWatcher<bool>::finished, this, &MainWindow::onScanFinished);
+    connect(&pollWatcher_, &QFutureWatcher<int>::finished, this, &MainWindow::onPollFinished);
 }
 
 MainWindow::~MainWindow() {
+    scanWatcher_.waitForFinished();
+    pollWatcher_.waitForFinished();
     delete scanner_;
 }
 
 void MainWindow::setStatus(const QString& msg) {
     statusLabel_->setText(msg);
+}
+
+static void startStatusPulse(QLabel* label, QObject* owner) {
+    auto* pulseFx = new QGraphicsOpacityEffect(label);
+    pulseFx->setOpacity(1.0);
+    label->setGraphicsEffect(pulseFx);
+    auto* pulse = new QPropertyAnimation(pulseFx, "opacity", owner);
+    pulse->setDuration(1400);
+    pulse->setKeyValueAt(0.0, 1.0);
+    pulse->setKeyValueAt(0.5, 0.45);
+    pulse->setKeyValueAt(1.0, 1.0);
+    pulse->setLoopCount(-1);
+    pulse->start(QAbstractAnimation::DeleteWhenStopped);
+}
+
+static void stopStatusPulse(QLabel* label) {
+    // Deleting the effect stops (and deletes) the animation driving it.
+    label->setGraphicsEffect(nullptr);
 }
 
 void MainWindow::onAttachClicked() {
@@ -581,86 +531,154 @@ void MainWindow::onAttachClicked() {
     }
     if (!mem_.attach(*pid)) {
         QMessageBox::critical(this, "Attach failed",
-                              QString("Could not open /proc/%1/mem — %2\n\n"
-                                      "You likely need to run this program with sudo.")
+                              QString("Could not open the memory of process %1 — %2\n\n"
+                                      "On Linux, give the binary cap_sys_ptrace or run it with sudo.")
                                   .arg(*pid).arg(QString::fromStdString(mem_.lastError())));
         return;
     }
     setStatus(QString("◇  Connected to PID %1  ·  scanning memory…").arg(*pid));
     attachBtn_->setEnabled(false);
+    delete scanner_;
     scanner_ = new Scanner(mem_, [this](const std::string& msg){
         QMetaObject::invokeMethod(this, [this, msg](){
             setStatus(QString("◇  %1").arg(QString::fromStdString(msg)));
         }, Qt::QueuedConnection);
     });
-    // Pulse the status label gently while scanning runs.
-    auto* pulseFx = new QGraphicsOpacityEffect(statusLabel_);
-    pulseFx->setOpacity(1.0);
-    statusLabel_->setGraphicsEffect(pulseFx);
-    auto* pulse = new QPropertyAnimation(pulseFx, "opacity", this);
-    pulse->setObjectName("statusPulse");
-    pulse->setDuration(1400);
-    pulse->setKeyValueAt(0.0, 1.0);
-    pulse->setKeyValueAt(0.5, 0.45);
-    pulse->setKeyValueAt(1.0, 1.0);
-    pulse->setLoopCount(-1);
-    pulse->start();
-    runEnumerateAsync();
+    shownGeneration_ = 0;
+    modePinned_ = false;
+    runLocateAsync();
 }
 
-void MainWindow::runEnumerateAsync() {
-    auto future = QtConcurrent::run([this]() {
-        // Detect the LuaNumber class pointer ONCE (during the very first scan).
-        // It's the IL2CPP class pointer for Language.Lua.LuaNumber and never
-        // changes for the lifetime of the running process. Re-detecting on
-        // Refresh is heuristic and can pick a different cluster, which would
-        // make enumerate() match non-LuaNumber objects → garbage values.
-        if (luaNumberTypePtr_ == 0) {
-            auto tp = scanner_->detectLuaNumberTypePtr();
-            if (!tp) {
-                QMetaObject::invokeMethod(this, [this](){
-                    QMessageBox::critical(this, "Scan failed",
-                                          "Could not detect the LuaNumber class pointer.\n"
-                                          "Make sure you're past the main menu.");
-                }, Qt::QueuedConnection);
-                return;
-            }
-            luaNumberTypePtr_ = *tp;
-        }
-        variables_ = scanner_->enumerate(luaNumberTypePtr_);
-    });
-    scanWatcher_.setFuture(future);
+void MainWindow::runLocateAsync() {
+    if (!scanner_ || scanWatcher_.isRunning()) return;
+    startStatusPulse(statusLabel_, this);
+    Scanner* s = scanner_;
+    // Let a poll in flight finish first: both use the scanner.
+    pollWatcher_.waitForFinished();
+    scanWatcher_.setFuture(QtConcurrent::run([s]() { return s->locate(); }));
 }
 
 void MainWindow::onScanFinished() {
-    // Stop the scanning pulse and restore opacity.
-    if (auto* fx = qobject_cast<QGraphicsOpacityEffect*>(statusLabel_->graphicsEffect())) {
-        fx->setOpacity(1.0);
-    }
-    statusLabel_->setGraphicsEffect(nullptr);
-
-    populateTable();
-    detectCampaignMode();
-    if (!variables_.empty()) {
-        filter_->setEnabled(true);
+    stopStatusPulse(statusLabel_);
+    bool ok = scanWatcher_.result();
+    if (!ok) {
+        bool alive = ProcessMem::findPidByName("Suzerain.exe").has_value();
+        if (!alive) {
+            mem_.detach();
+            table_->setRowCount(0);
+            valueItems_.clear();
+            updateHeroStrip();
+            attachBtn_->setEnabled(true);
+            refreshBtn_->setEnabled(false);
+            filter_->setEnabled(false);
+            setStatus("◇  Suzerain closed  ·  click Attach when it runs again");
+            return;
+        }
+        // Main menu, a loading screen, or the table was mid-rebuild: the
+        // live poll keeps retrying.
         refreshBtn_->setEnabled(true);
-        setStatus(QString("◆  Connected  ·  PID %1  ·  %2 variables  ·  double-click any value to edit")
-                      .arg(mem_.pid()).arg(variables_.size()));
-    } else {
-        attachBtn_->setEnabled(true);
-        setStatus("◇  No variables found  ·  is the game past the main menu?");
+        if (table_->rowCount() == 0) attachBtn_->setEnabled(true);
+        setStatus("◇  No Lua variables found yet  ·  is the game past the main menu? Retrying…");
+        return;
     }
+    if (scanner_->generation() != shownGeneration_) populateTable();
+    detectCampaignMode();
+    updateHeroStrip();
+    filter_->setEnabled(true);
+    refreshBtn_->setEnabled(true);
+    setStatus(QString("◆  Connected  ·  PID %1  ·  %2 variables  ·  double-click any value to edit")
+                  .arg(mem_.pid()).arg(valueItems_.size()));
+}
+
+void MainWindow::pollAsync() {
+    if (!mem_.isAttached() || !scanner_) return;
+    if (scanWatcher_.isRunning() || pollWatcher_.isRunning()) return;
+    if (!scanner_->located()) {
+        // Lost earlier (or never found): look again, gently.
+        static int backoff = 0;
+        if (++backoff % 5 == 0) runLocateAsync();
+        return;
+    }
+    Scanner* s = scanner_;
+    pollWatcher_.setFuture(QtConcurrent::run([s]() { return (int)s->refresh(); }));
+}
+
+void MainWindow::onPollFinished() {
+    if (!scanner_) return;
+    auto health = (Scanner::Health)pollWatcher_.result();
+    QString event = QString::fromStdString(scanner_->lastEvent());
+    if (health == Scanner::Health::Lost) {
+        setStatus(QString("◇  Lost track of the game's variables (%1)  ·  re-scanning…").arg(event));
+        runLocateAsync();
+        return;
+    }
+    if (health == Scanner::Health::Rebuilt && !event.isEmpty()) {
+        lastEventShown_ = event;
+        setStatus(QString("◆  Connected  ·  PID %1  ·  %2").arg(mem_.pid()).arg(event));
+    }
+    if (scanner_->generation() != shownGeneration_) populateTable();
+    else applyValues();
+    if (!modePinned_) detectCampaignMode();   // follows a newly loaded campaign
+    for (auto* c : { heroSlot0_, heroSlot1_, heroSlot2_, heroSlot3_ })
+        if (c->isVisible()) c->refresh();
+}
+
+// Writes the new values into the table's cells, leaving the one being edited alone.
+void MainWindow::applyValues() {
+    QTableWidgetItem* editing = nullptr;
+    if (auto* fw = QApplication::focusWidget()) {
+        if (qobject_cast<QLineEdit*>(fw)) {
+            for (QWidget* p = fw->parentWidget(); p; p = p->parentWidget()) {
+                if (p == table_->viewport() || p == table_) { editing = table_->currentItem(); break; }
+            }
+        }
+    }
+    auto names = scanner_->names();
+    auto values = scanner_->values();
+    suppressCellEvent_ = true;
+    for (size_t i = 0; i < names.size() && i < values.size(); ++i) {
+        auto it = valueItems_.find(names[i]);
+        if (it == valueItems_.end() || it->second == editing) continue;
+        QString shown = QString::fromStdString(Scanner::formatValue(values[i]));
+        if (it->second->text() != shown) it->second->setText(shown);
+    }
+    suppressCellEvent_ = false;
+}
+
+bool MainWindow::writeVariable(const QString& name, const QString& text) {
+    if (!scanner_) return false;
+    std::string n = name.toStdString();
+    auto cur = scanner_->value(n);
+    if (!cur) {
+        setStatus(QString("◇  %1 is no longer in the game's variables").arg(name));
+        return false;
+    }
+    auto v = Scanner::parseValue(text.toStdString(), cur->type);
+    if (!v) {
+        QString kind = cur->type == VarType::Bool ? "true or false" : cur->type == VarType::Number ? "a number" : "text";
+        QMessageBox::warning(this, "Invalid value", QString("%1 takes %2.").arg(name, kind));
+        return false;
+    }
+    // A poll may be reading on the worker thread; write() waits for it, but
+    // finish it first so its (older) values don't land after the write.
+    pollWatcher_.waitForFinished();
+    auto r = scanner_->write(n, *v);
+    if (!r.ok) {
+        QMessageBox::warning(this, "Write failed", QString("%1: %2").arg(name, QString::fromStdString(r.message)));
+    } else {
+        setStatus(QString("◆  Connected  ·  PID %1  ·  %2 = %3")
+                      .arg(mem_.pid()).arg(name, QString::fromStdString(Scanner::formatValue(*v))));
+    }
+    applyValues();
+    for (auto* c : { heroSlot0_, heroSlot1_, heroSlot2_, heroSlot3_ }) c->refresh();
+    return r.ok;
 }
 
 void MainWindow::updateHeroStrip() {
     auto bindBy = [&](HeroCell* cell, const QString& label, const char* key) {
         cell->setLabel(label);
-        uint64_t addr = 0;
-        if (key) {
-            auto it = variables_.find(key);
-            if (it != variables_.end()) addr = it->second.valueSlotAddr;
-        }
-        cell->bind(mem_.isAttached() ? &mem_ : nullptr, addr);
+        bool live = mem_.isAttached() && scanner_ && key;
+        cell->bind(live ? scanner_ : nullptr, key ? key : "");
     };
 
     if (mode_ == CampaignMode::Sordland) {
@@ -707,21 +725,23 @@ void MainWindow::onSetRizia() {
     updateHeroStrip();
 }
 
+// 4.0 keeps every campaign's variables in the one table, so the campaign is
+// read from the story packs' progress flags: the one whose prologue is done (or
+// whose turn counter has moved) and whose story isn't finished is being played.
+// A Rizia game marks Sordland's story finished, as it follows on from it.
 void MainWindow::detectCampaignMode() {
-    // Only auto-detect on the FIRST scan after attaching. Subsequent scans
-    // (Refresh) preserve whatever the user has selected.
-    if (firstScanDone_) {
-        updateHeroStrip();
-        return;
-    }
-    firstScanDone_ = true;
-    bool hasRizia    = variables_.count("RiziaDLC.Resources_Budget") > 0;
-    bool hasSordland = variables_.count("BaseGame.GovernmentBudget") > 0;
-    if (hasRizia && !hasSordland) {
-        onSetRizia();
-    } else {
-        onSetSordland();
-    }
+    if (modePinned_ || !scanner_) return;
+    auto active = [this](const std::string& set) {
+        auto num = [&](const char* k) { auto v = scanner_->value(set + k); return v ? v->number : 0.0; };
+        bool started = num(".IsPrologueCompleted") != 0.0 || num(".CurrentTurn") > 1.0;
+        return started && num(".IsStoryPackCompleted") == 0.0;
+    };
+    bool rizia = active("RiziaDLCSetup"), sordland = active("BaseGameSetup");
+    CampaignMode want = mode_;
+    if (rizia && !sordland) want = CampaignMode::Rizia;
+    else if (sordland && !rizia) want = CampaignMode::Sordland;
+    if (want == CampaignMode::Rizia && (mode_ != want || !riziaBtn_->isChecked())) onSetRizia();
+    else if (want == CampaignMode::Sordland && (mode_ != want || !sordlandBtn_->isChecked())) onSetSordland();
 }
 
 void MainWindow::mousePressEvent(QMouseEvent* event) {
@@ -748,32 +768,34 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 
 void MainWindow::populateTable() {
     suppressCellEvent_ = true;
+    shownGeneration_ = scanner_->generation();
+    auto names = scanner_->names();
+    auto values = scanner_->values();
+    auto* hdr = table_->horizontalHeader();
+    int sortCol = hdr->sortIndicatorSection();
+    Qt::SortOrder sortOrder = hdr->sortIndicatorOrder();
+    if (sortCol < 0 || sortCol > 1) { sortCol = 0; sortOrder = Qt::AscendingOrder; }
+
     table_->setSortingEnabled(false);
-    table_->setRowCount((int)variables_.size());
-
-    std::vector<std::pair<std::string, VariableEntry>> sorted(variables_.begin(), variables_.end());
-    std::sort(sorted.begin(), sorted.end(), [](auto& a, auto& b){ return a.first < b.first; });
-
-    int row = 0;
-    for (auto& [name, entry] : sorted) {
-        double v = scanner_->readValue(entry);
-        auto* nameItem = new QTableWidgetItem(QString::fromStdString(name));
+    table_->setUpdatesEnabled(false);
+    table_->clearContents();
+    table_->setRowCount((int)names.size());
+    valueItems_.clear();
+    valueItems_.reserve(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto* nameItem = new QTableWidgetItem(QString::fromStdString(names[i]));
         nameItem->setFlags(nameItem->flags() & ~Qt::ItemIsEditable);
-        // Store the value-slot address in UserRole. Reads/writes indirect
-        // through it: slot → current LuaNumber → value.
-        nameItem->setData(Qt::UserRole, QVariant::fromValue(entry.valueSlotAddr));
-
-        QString shown = (v == std::trunc(v)) ? QString::number((long long)v) : QString::number(v);
-        auto* valItem = new NumericValueItem(shown);
-
-        table_->setItem(row, 0, nameItem);
-        table_->setItem(row, 1, valItem);
-        row++;
+        auto* valItem = new NumericValueItem(QString::fromStdString(Scanner::formatValue(values[i])));
+        if (values[i].type != VarType::Number && values[i].type != VarType::Bool && values[i].type != VarType::String)
+            valItem->setFlags(valItem->flags() & ~Qt::ItemIsEditable);
+        table_->setItem((int)i, 0, nameItem);
+        table_->setItem((int)i, 1, valItem);
+        valueItems_[names[i]] = valItem;
     }
-    // Initial sort once (by name asc) — rows then hold position. The user
-    // re-sorts manually by clicking the column headers.
-    table_->sortItems(0, Qt::AscendingOrder);
-    table_->horizontalHeader()->setSortIndicator(0, Qt::AscendingOrder);
+    // Sort once; rows then hold their position until the user clicks a header.
+    table_->sortItems(sortCol, sortOrder);
+    hdr->setSortIndicator(sortCol, sortOrder);
+    table_->setUpdatesEnabled(true);
     suppressCellEvent_ = false;
     applyFilter(filter_->text());
 }
@@ -786,6 +808,7 @@ void MainWindow::onFilterChanged(const QString& text) {
 //   <text>           substring on name OR value (case-insensitive)
 //   =<num>           value exactly equals num
 //   !=<num>          value not equal
+//   =<text>, !=<text> value is (not) exactly that text, e.g. =true
 //   >, >=, <, <=     value comparison
 void MainWindow::applyFilter(const QString& text) {
     QString raw = text.trimmed();
@@ -795,12 +818,14 @@ void MainWindow::applyFilter(const QString& text) {
     QString op;
     double opVal = 0.0;
     bool hasOp = false;
+    QString opText;   // for =text / !=text
     auto tryOp = [&](const QString& sym) {
         if (raw.startsWith(sym)) {
             QString rest = raw.mid(sym.size()).trimmed();
             bool ok = false;
             double v = rest.toDouble(&ok);
             if (ok) { op = sym; opVal = v; hasOp = true; }
+            else if ((sym == "=" || sym == "!=") && !rest.isEmpty()) { op = sym; opText = rest.toLower(); hasOp = true; ok = true; }
             return ok;
         }
         return false;
@@ -817,6 +842,9 @@ void MainWindow::applyFilter(const QString& text) {
         bool show;
         if (raw.isEmpty()) {
             show = true;
+        } else if (hasOp && !opText.isEmpty()) {
+            bool same = valItem->text().toLower() == opText;
+            show = op == "=" ? same : !same;
         } else if (hasOp) {
             bool ok = false;
             double v = valItem->text().toDouble(&ok);
@@ -838,9 +866,10 @@ void MainWindow::applyFilter(const QString& text) {
     }
     if (mem_.isAttached()) {
         setStatus(QString("◆  Connected  ·  PID %1  ·  %2 of %3 visible")
-                      .arg(mem_.pid()).arg(visible).arg(variables_.size()));
+                      .arg(mem_.pid()).arg(visible).arg(valueItems_.size()));
     }
 }
+
 
 void MainWindow::onCellChanged(int row, int column) {
     if (suppressCellEvent_) return;
@@ -848,38 +877,12 @@ void MainWindow::onCellChanged(int row, int column) {
     auto* nameItem = table_->item(row, 0);
     auto* valItem = table_->item(row, 1);
     if (!nameItem || !valItem) return;
-    bool ok = false;
-    double newVal = valItem->text().toDouble(&ok);
-    if (!ok) {
-        QMessageBox::warning(this, "Invalid value", "Please enter a number.");
-        // Restore previous shown value via the value-slot indirection.
-        uint64_t slot = nameItem->data(Qt::UserRole).toULongLong();
-        double cur = 0.0;
-        readVariableValue(&mem_, slot, cur);
-        suppressCellEvent_ = true;
-        valItem->setText((cur == std::trunc(cur)) ? QString::number((long long)cur) : QString::number(cur));
-        suppressCellEvent_ = false;
-        return;
-    }
-    uint64_t slot = nameItem->data(Qt::UserRole).toULongLong();
-    if (!writeVariableValue(&mem_, slot, newVal)) {
-        QMessageBox::critical(this, "Write failed",
-                              QString("Could not write to slot 0x%1.").arg(slot, 0, 16));
-    }
-    // Re-format the displayed value
-    suppressCellEvent_ = true;
-    valItem->setText((newVal == std::trunc(newVal)) ? QString::number((long long)newVal) : QString::number(newVal));
-    suppressCellEvent_ = false;
-    // If the edited variable is one of the hero-strip stats, reflect the new value.
-    updateHeroStrip();
+    writeVariable(nameItem->text(), valItem->text());
 }
 
 void MainWindow::onRefreshClicked() {
+    // Rarely needed: the live poll re-anchors by itself. This forces a full re-scan.
     refreshBtn_->setEnabled(false);
-    filter_->setEnabled(false);
     setStatus("◇  Re-scanning memory…");
-    table_->clearContents();
-    table_->setRowCount(0);
-    variables_.clear();
-    runEnumerateAsync();
+    runLocateAsync();
 }
