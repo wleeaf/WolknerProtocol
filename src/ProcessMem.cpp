@@ -1,5 +1,6 @@
 #include "ProcessMem.h"
 
+#include <algorithm>
 #include <cstring>
 #include <cstdio>
 
@@ -147,10 +148,7 @@ bool ProcessMem::readInto(uint64_t addr, void* buf, size_t n) const {
 }
 
 std::vector<bool> ProcessMem::readMany(const std::vector<ReadReq>& reqs) const {
-    std::vector<bool> ok(reqs.size(), false);
-    for (size_t i = 0; i < reqs.size(); ++i)
-        ok[i] = readInto(reqs[i].addr, reqs[i].dst, reqs[i].len);
-    return ok;
+    return readManyCoalesced(reqs);
 }
 
 bool ProcessMem::write(uint64_t addr, const void* buf, size_t n) {
@@ -169,7 +167,6 @@ bool ProcessMem::write(uint64_t addr, const void* buf, size_t n) {
 #include <fcntl.h>
 #include <fstream>
 #include <regex>
-#include <algorithm>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -311,3 +308,50 @@ bool ProcessMem::write(uint64_t addr, const void* buf, size_t n) {
     return true;
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Both platforms
+
+std::vector<bool> ProcessMem::readManyCoalesced(const std::vector<ReadReq>& reqs, size_t* calls) const {
+    // Two requests join one span only if the gap between them is under a page,
+    // so a span never covers a page that no request touches: if every request
+    // is readable, so is the span. A span that fails is read request by request.
+    constexpr uint64_t kMaxGap = 512, kMaxSpan = 64 * 1024;
+    std::vector<bool> ok(reqs.size(), false);
+    std::vector<size_t> order;
+    order.reserve(reqs.size());
+    for (size_t i = 0; i < reqs.size(); ++i)
+        if (reqs[i].addr && reqs[i].len) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return reqs[a].addr < reqs[b].addr; });
+    size_t n = 0;
+    std::vector<uint8_t> buf;
+    for (size_t i = 0; i < order.size();) {
+        uint64_t start = reqs[order[i]].addr, end = start + reqs[order[i]].len;
+        size_t j = i + 1;
+        while (j < order.size()) {
+            const auto& r = reqs[order[j]];
+            uint64_t e = std::max(end, r.addr + r.len);
+            if (r.addr > end + kMaxGap || e - start > kMaxSpan) break;
+            end = e;
+            ++j;
+        }
+        buf.resize(end - start);
+        ++n;
+        if (readInto(start, buf.data(), buf.size())) {
+            for (size_t k = i; k < j; ++k) {
+                const auto& r = reqs[order[k]];
+                std::memcpy(r.dst, buf.data() + (r.addr - start), r.len);
+                ok[order[k]] = true;
+            }
+        } else {
+            for (size_t k = i; k < j; ++k) {
+                const auto& r = reqs[order[k]];
+                ok[order[k]] = readInto(r.addr, r.dst, r.len);
+                ++n;
+            }
+        }
+        i = j;
+    }
+    if (calls) *calls = n;
+    return ok;
+}

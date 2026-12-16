@@ -42,6 +42,13 @@ public:
     struct ReadReq { uint64_t addr; void* dst; size_t len; };
     std::vector<bool> readMany(const std::vector<ReadReq>& reqs) const;
 
+    // The same through readInto, but requests lying close together are read
+    // as one span (at most 64 KiB), so 34,000 small reads become a few hundred
+    // calls. readMany uses this on Windows, where each read is a system call
+    // (and under Wine, a round trip through wineserver). `calls`, if given,
+    // receives the number of reads made.
+    std::vector<bool> readManyCoalesced(const std::vector<ReadReq>& reqs, size_t* calls = nullptr) const;
+
     // Re-read the process's memory map (regions come and go as the heap grows).
     bool refreshRegions() { return loadMaps(); }
 
