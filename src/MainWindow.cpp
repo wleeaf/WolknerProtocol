@@ -664,7 +664,7 @@ bool MainWindow::writeVariable(const QString& name, const QString& text) {
     pollWatcher_.waitForFinished();
     auto r = scanner_->write(n, *v);
     if (!r.ok) {
-        QMessageBox::warning(this, "Write failed", QString("%1: %2").arg(name, QString::fromStdString(r.message)));
+        setStatus(QString("◇  %1").arg(QString::fromStdString(r.message)));
     } else {
         setStatus(QString("◆  Connected  ·  PID %1  ·  %2 = %3")
                       .arg(mem_.pid()).arg(name, QString::fromStdString(Scanner::formatValue(*v))));

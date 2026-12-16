@@ -35,7 +35,11 @@ constexpr uint64_t DV_HASH = 0x14;
 constexpr uint64_t TABLE_VALUES = 0x18, TABLE_OWNER = 0x38;
 constexpr uint64_t LIST_HEAD = 0x10, LIST_COUNT = 0x18;
 constexpr uint64_t NODE_LIST = 0x10, NODE_NEXT = 0x18, NODE_KEY = 0x28, NODE_VALUE = 0x30, NODE_SIZE = 0x38;
-constexpr uint64_t SCRIPT_GLOBALS = 0x28;
+constexpr uint64_t SCRIPT_GLOBALS = 0x28, SCRIPT_BYTECODE = 0x18;
+constexpr uint64_t BYTECODE_CODE = 0x18;                  // ByteCode.Code: List<Instruction>
+constexpr uint64_t LISTT_ITEMS = 0x10, LISTT_SIZE = 0x18; // System.Collections.Generic.List<T>
+constexpr uint64_t ARRAY_DATA = 0x20;                     // first element of an Il2CppArray
+constexpr uint64_t INSTR_VALUE = 0x30;                    // Instruction.Value
 constexpr uint64_t ENGINE_SCRIPT = 0x10;
 
 constexpr int32_t kMaxVariables = 2'000'000;   // sanity bound on the table size
@@ -633,27 +637,122 @@ Scanner::Health Scanner::refreshLocked() {
 // Writing
 //
 // The game never changes a DynValue in place: every assignment stores a new
-// one in the table entry. But many entries point at objects that are not
-// theirs alone:
-//   - every `true` and `false` is one of two shared objects;
-//   - a value copied from another variable is shared with it;
-//   - a read-only value is a constant of a compiled Lua chunk (MoonSharp's
-//     bytecode holds it), e.g. the save's variable dump or `X = 5`.
-// Changing such an object in place would change the other variables, or the
-// constant (which the Story Kit's chunk cache runs again). So:
-//   - Bool and String: the entry is pointed at an existing read-only object
-//     that already holds the wanted value (for booleans, the shared true and
-//     false). Read-only objects stay alive as long as the bytecode, so the
-//     game's garbage collector (incremental, and blind to our writes) can't
-//     free one out from under the entry.
-//   - Number: written in place when the object is writable and no other
-//     variable uses it (the usual case once the game has done arithmetic on
-//     it); otherwise pointed at an existing read-only number with exactly
-//     that value; otherwise, if the object is a constant no other variable
-//     uses, written in place: right after loading a save every number is a
-//     constant of the save's dump, a chunk the game has already run.
-// Every write first re-checks the whole anchor chain, so it always lands in
-// the table the game is using right now.
+// one in the table entry. Many entries point at objects that aren't theirs
+// alone: `true` and `false` are two shared objects, a value copied from
+// another variable is shared with it, and a read-only value is a constant
+// held by compiled Lua code (an Instruction of the Script's ByteCode). A
+// constant must never be changed: that code may run again and would then
+// assign the edited value, possibly to other variables.
+//
+// Pointing an entry at another object is a pointer write the game's
+// incremental garbage collector doesn't see, so the object must stay alive
+// on its own. The guarantee relied on: an object is used only if it is
+//   - DynValue.True / DynValue.False (static fields, alive for the process), or
+//   - the Value of an Instruction in the *live* Script's ByteCode.Code, which
+//     the live Script keeps reachable (MoonSharp only appends to it).
+// Literals are read from the live engine only (never by a heap scan, which
+// can't tell a dead engine's constants from live ones), the index is dropped
+// whenever the Script or its ByteCode changes, and right before the pointer
+// is written the literal is re-checked: Code[index] is still the Instruction,
+// its Value is still the object, and the object is still a read-only value
+// equal to the one wanted. refreshLocked() has just re-followed the chain from
+// the static anchor, so a_.script is the engine the game is using.
+//
+// So:
+//   - Bool: point at DynValue.True / False.
+//   - Number: write in place if the object is writable and no other variable
+//     uses it (the usual case once the game has done arithmetic on it);
+//     otherwise point at a live literal with exactly that value; otherwise
+//     refuse.
+//   - String: point at a live literal with that text; otherwise refuse.
+
+void Scanner::updateLiterals() {
+    uint64_t bc = 0;
+    if (!mem_.readInto(a_.script + SCRIPT_BYTECODE, &bc, 8) || !plausiblePtr(bc)) bc = 0;
+    if (lit_.script != a_.script || lit_.bytecode != bc) {
+        lit_ = LiteralIndex{};
+        lit_.script = a_.script;
+        lit_.bytecode = bc;
+        // DynValue's static block holds Void, Nil, True, False (after an int).
+        uint64_t statics = 0, slots[0x40 / 8] = {};
+        if (mem_.readInto(a_.dynKlass + KLASS_STATIC_FIELDS, &statics, 8) && plausiblePtr(statics)
+            && mem_.readInto(statics, slots, sizeof(slots))) {
+            for (uint64_t p : slots) {
+                DynRaw d;
+                if (!readDyn(p, d) || d.klass != a_.dynKlass || !d.readOnly || d.type != DT_Boolean) continue;
+                (d.number != 0.0 ? lit_.trueDv : lit_.falseDv) = p;
+            }
+        }
+    }
+    if (!bc) return;
+    uint64_t list = 0, items = 0;
+    int32_t size = 0;
+    if (!mem_.readInto(bc + BYTECODE_CODE, &list, 8) || !plausiblePtr(list)
+        || !mem_.readInto(list + LISTT_ITEMS, &items, 8) || !plausiblePtr(items)
+        || !mem_.readInto(list + LISTT_SIZE, &size, 4) || size < 0) return;
+    if ((uint32_t)size < lit_.scanned) {   // not expected (append-only); start over
+        lit_.numbers.clear(); lit_.strings.clear(); lit_.scanned = 0;
+    }
+    uint32_t from = lit_.scanned, to = (uint32_t)size;
+    if (from == to) return;
+    std::vector<uint64_t> instrs(to - from);
+    if (!mem_.readInto(items + ARRAY_DATA + (uint64_t)from * 8, instrs.data(), instrs.size() * 8)) return;
+    if (!lit_.instrKlass)
+        for (uint64_t in : instrs)
+            if (plausiblePtr(in) && className(in) == "Instruction") { mem_.readInto(in + OBJ_KLASS, &lit_.instrKlass, 8); break; }
+    if (!lit_.instrKlass) return;
+
+    std::vector<uint64_t> values(instrs.size(), 0);
+    std::vector<ProcessMem::ReadReq> reqs;
+    reqs.reserve(instrs.size());
+    for (size_t i = 0; i < instrs.size(); ++i)
+        reqs.push_back({ plausiblePtr(instrs[i]) ? instrs[i] + INSTR_VALUE : 0, &values[i], 8 });
+    auto ok = mem_.readMany(reqs);
+    std::vector<std::array<uint8_t, DV_SIZE>> raw(instrs.size());
+    reqs.clear();
+    for (size_t i = 0; i < instrs.size(); ++i)
+        reqs.push_back({ (ok[i] && plausiblePtr(values[i])) ? values[i] : 0, raw[i].data(), DV_SIZE });
+    auto ok2 = mem_.readMany(reqs);
+    for (size_t i = 0; i < instrs.size(); ++i) {
+        if (!ok[i] || !ok2[i] || !plausiblePtr(values[i])) continue;
+        DynRaw d;
+        std::memcpy(&d.klass, raw[i].data(), 8);
+        d.readOnly = raw[i][DV_READONLY] != 0;
+        std::memcpy(&d.number, raw[i].data() + DV_NUMBER, 8);
+        std::memcpy(&d.type, raw[i].data() + DV_TYPE, 4);
+        if (d.klass != a_.dynKlass || !d.readOnly) continue;
+        Literal l{ instrs[i], values[i], from + (uint32_t)i };
+        if (d.type == DT_Number) {
+            double n = d.number == 0.0 ? 0.0 : d.number;   // -0 and 0 are the same value
+            uint64_t bits;
+            std::memcpy(&bits, &n, 8);
+            lit_.numbers.emplace(bits, l);
+        } else if (d.type == DT_String) {
+            lit_.strings.push_back(l);
+        }
+    }
+    lit_.scanned = to;
+}
+
+bool Scanner::literalLive(const Literal& l) const {
+    uint64_t bc = 0, list = 0, items = 0, instr = 0, klass = 0, value = 0;
+    int32_t size = 0;
+    return lit_.script == a_.script
+        && mem_.readInto(a_.script + SCRIPT_BYTECODE, &bc, 8) && bc == lit_.bytecode
+        && mem_.readInto(bc + BYTECODE_CODE, &list, 8) && plausiblePtr(list)
+        && mem_.readInto(list + LISTT_ITEMS, &items, 8) && plausiblePtr(items)
+        && mem_.readInto(list + LISTT_SIZE, &size, 4) && l.index < (uint32_t)size
+        && mem_.readInto(items + ARRAY_DATA + (uint64_t)l.index * 8, &instr, 8) && instr == l.instr
+        && mem_.readInto(instr + OBJ_KLASS, &klass, 8) && klass == lit_.instrKlass
+        && mem_.readInto(instr + INSTR_VALUE, &value, 8) && value == l.dv;
+}
+
+namespace {
+std::string shortName(const std::string& name) {
+    auto dot = name.rfind('.');
+    return dot == std::string::npos ? name : name.substr(dot + 1);
+}
+}
 
 WriteResult Scanner::write(const std::string& name, const VarValue& want) {
     std::lock_guard<std::mutex> g(mtx_);
@@ -670,64 +769,75 @@ WriteResult Scanner::write(const std::string& name, const VarValue& want) {
     }
     if (v.value == want) { r.ok = true; r.message = "unchanged"; return r; }
 
-    std::unordered_map<uint64_t, int> refs;
-    for (const auto& x : vars_) refs[x.valueDv]++;
-
-    auto pointAt = [&](uint64_t dv) -> bool {
-        // Re-check the donor right before using it.
-        DynRaw d;
-        if (!readDyn(dv, d) || d.klass != a_.dynKlass || !d.readOnly) return false;
-        return mem_.write(v.node + NODE_VALUE, &dv, 8);
+    const std::string shown = formatValue(want), shortN = shortName(name);
+    auto refuse = [&](const std::string& why, bool retry) {
+        r.message = "Can't set " + shortN + " to " + shown + (retry ? " yet: " : ": ") + why
+                  + (retry ? " Let the game change " + shortN + " once, then try again." : "");
+        return r;
     };
-    // The most shared read-only object holding the wanted value.
-    auto donor = [&](auto matches) -> uint64_t {
-        uint64_t best = 0; int bestRefs = 0;
-        for (const auto& x : vars_) {
-            if (!x.readOnly || x.valueDv == v.valueDv || !matches(x)) continue;
-            if (refs[x.valueDv] > bestRefs) { best = x.valueDv; bestRefs = refs[x.valueDv]; }
-        }
-        return best;
+    // Point the entry at `dv`, after checking it once more.
+    auto pointAt = [&](uint64_t dv, const Literal* lit) -> bool {
+        DynRaw d;
+        if (lit && !literalLive(*lit)) return false;
+        if (!readDyn(dv, d) || d.klass != a_.dynKlass || !d.readOnly) return false;
+        VarValue got = toValue(d);
+        if (got.type == VarType::String) got.text = readString(d.object).value_or(std::string());
+        if (!(got == want)) return false;
+        return mem_.write(v.node + NODE_VALUE, &dv, 8);
     };
 
     bool done = false;
     if (want.type == VarType::Bool) {
-        uint64_t d = donor([&](const Var& x) { return x.value.type == VarType::Bool && x.value.number == want.number; });
-        if (!d) { r.message = "no existing " + formatValue(want) + " value to point at"; return r; }
-        done = pointAt(d);
-        r.message = "pointed at the game's shared " + formatValue(want);
+        updateLiterals();
+        uint64_t dv = want.number != 0.0 ? lit_.trueDv : lit_.falseDv;
+        if (!dv) return refuse("the game's shared " + shown + " wasn't found.", false);
+        done = pointAt(dv, nullptr);
+        r.message = "pointed at the game's shared " + shown;
     } else if (want.type == VarType::String) {
-        uint64_t d = donor([&](const Var& x) { return x.value.type == VarType::String && x.value.text == want.text; });
-        if (!d) {
-            r.message = "Wolkner can only set text values the game already uses somewhere; \"" + want.text + "\" isn't one";
-            return r;
+        updateLiterals();
+        const Literal* found = nullptr;
+        for (const auto& l : lit_.strings) {
+            DynRaw d;
+            if (!readDyn(l.dv, d)) continue;
+            auto c = strCache_.find(d.object);
+            if (c == strCache_.end()) c = strCache_.emplace(d.object, readString(d.object).value_or(std::string())).first;
+            if (c->second == want.text) { found = &l; break; }
         }
-        done = pointAt(d);
+        if (!found) return refuse("the game has no such text to point at (Wolkner can only use text the game's scripts contain).", false);
+        done = pointAt(found->dv, found);
         r.message = "pointed at an existing \"" + want.text + "\"";
     } else if (want.type == VarType::Number) {
-        bool shared = refs[v.valueDv] > 1;
-        auto inPlace = [&]() {
+        int users = 0;
+        for (const auto& x : vars_) users += x.valueDv == v.valueDv;
+        if (!v.readOnly && users <= 1) {
             int32_t noHash = -1;   // DynValue caches its hash code; drop it
-            return mem_.write(v.valueDv + DV_NUMBER, &want.number, 8) && mem_.write(v.valueDv + DV_HASH, &noHash, 4);
-        };
-        if (!v.readOnly && !shared) {
-            done = inPlace();
+            done = mem_.write(v.valueDv + DV_NUMBER, &want.number, 8) && mem_.write(v.valueDv + DV_HASH, &noHash, 4);
             r.message = "written in place";
-        } else if (uint64_t d = donor([&](const Var& x) { return x.value.type == VarType::Number && x.value.number == want.number; })) {
-            done = pointAt(d);
-            r.message = "pointed at an existing " + formatValue(want);
-        } else if (!shared) {
-            done = inPlace();
-            r.message = "written into its constant";
         } else {
-            r.message = "its value object is shared with " + std::to_string(refs[v.valueDv] - 1) +
-                        " other variable(s), so it can't be changed in place; change it in-game once, then edit again";
-            return r;
+            updateLiterals();
+            double n = want.number == 0.0 ? 0.0 : want.number;
+            uint64_t bits;
+            std::memcpy(&bits, &n, 8);
+            auto f = lit_.numbers.find(bits);
+            if (f == lit_.numbers.end())
+                return refuse(v.readOnly ? "the game has no " + shown + " to point at."
+                                         : "its value is shared with another variable.", true);
+            done = pointAt(f->second.dv, &f->second);
+            if (!done) {
+                // The code changed under us; re-read it once.
+                lit_ = LiteralIndex{};
+                updateLiterals();
+                f = lit_.numbers.find(bits);
+                if (f == lit_.numbers.end()) return refuse("the game has no " + shown + " to point at.", true);
+                done = pointAt(f->second.dv, &f->second);
+            }
+            r.message = "pointed at the game's constant " + shown;
         }
     } else {
         r.message = "this value can't be edited";
         return r;
     }
-    if (!done) { r.message = "write failed: " + mem_.lastError(); return r; }
+    if (!done) { r.message = "write failed" + (mem_.lastError().empty() ? std::string() : ": " + mem_.lastError()); return r; }
 
     // Read it back through the table.
     refreshLocked();
@@ -777,7 +887,12 @@ std::string Scanner::describeAnchors() const {
                   "root 0x%llx engine 0x%llx script 0x%llx globals 0x%llx table 0x%llx list 0x%llx count %d",
                   (unsigned long long)a_.root, (unsigned long long)a_.engine, (unsigned long long)a_.script,
                   (unsigned long long)a_.globals, (unsigned long long)a_.table, (unsigned long long)a_.list, a_.count);
-    return buf;
+    std::string out = buf;
+    if (lit_.script == a_.script && lit_.scanned)
+        out += " | literals: " + std::to_string(lit_.scanned) + " instructions, " + std::to_string(lit_.numbers.size())
+             + " distinct numbers, " + std::to_string(lit_.strings.size()) + " texts"
+             + (lit_.trueDv && lit_.falseDv ? ", true/false found" : ", true/false NOT found");
+    return out;
 }
 
 std::string Scanner::formatValue(const VarValue& v) {

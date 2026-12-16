@@ -116,6 +116,18 @@ private:
         int32_t type = -1;
     };
 
+    // A constant of the live engine's compiled Lua code: Code[index] is the
+    // Instruction `instr`, whose Value is the read-only DynValue `dv`.
+    struct Literal { uint64_t instr = 0, dv = 0; uint32_t index = 0; };
+    struct LiteralIndex {
+        uint64_t script = 0, bytecode = 0;   // the Script and ByteCode it was read from
+        uint64_t instrKlass = 0;             // Il2CppClass of Instruction, checked once by name
+        uint32_t scanned = 0;                // Code[0, scanned) is indexed
+        std::unordered_map<uint64_t, Literal> numbers;   // by the double's bits
+        std::vector<Literal> strings;
+        uint64_t trueDv = 0, falseDv = 0;    // DynValue.True / DynValue.False (static, permanent)
+    };
+
     // Everything below expects mtx_ held (or runs on private state).
     Health refreshLocked();
     bool rebuildFrom(uint64_t table, Anchors& a, std::vector<Var>& vars, std::string& why);
@@ -127,6 +139,8 @@ private:
     std::string className(uint64_t obj) const;
     static VarValue toValue(const DynRaw& d);
     void reindex();
+    void updateLiterals();
+    bool literalLive(const Literal& l) const;
 
     std::vector<uint64_t> scanNeedle(const std::vector<Region>& regions, const std::vector<uint8_t>& needle);
     std::vector<uint64_t> scanValues(const std::vector<Region>& regions, std::vector<uint64_t> values);
@@ -145,4 +159,5 @@ private:
     bool located_ = false;
     uint64_t rootSlot_ = 0;     // address of VeinsRuntimeManager._lua; never moves while the process lives
     std::string lastEvent_;
+    LiteralIndex lit_;
 };
