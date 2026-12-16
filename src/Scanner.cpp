@@ -3,31 +3,114 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
-#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <future>
-#include <mutex>
+#include <functional>
+#include <map>
 #include <thread>
-#include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 namespace {
-constexpr size_t CHUNK = 16 * 1024 * 1024;
-const std::array<const char*, 4> kPrefixes = {
-    "BaseGame.", "RiziaDLC.", "GameCondition.", "SuzVar."
-};
 
-static std::vector<uint8_t> encodeUtf16LE(const std::string& s) {
-    std::vector<uint8_t> out;
-    out.reserve(s.size() * 2);
-    for (char c : s) {
-        out.push_back((uint8_t)c);
-        out.push_back(0);
+constexpr size_t CHUNK = 16 * 1024 * 1024;
+// Leave most of the machine to the game and everything else running.
+unsigned scanThreads() {
+    unsigned hw = std::thread::hardware_concurrency();
+    return std::clamp(hw / 2, 1u, 6u);
+}
+
+// MoonSharp.Interpreter.DataType
+enum : int32_t { DT_Nil = 0, DT_Void = 1, DT_Boolean = 2, DT_Number = 3, DT_String = 4, DT_Table = 6 };
+
+// Offsets, see Scanner.h.
+constexpr uint64_t OBJ_KLASS = 0x00;
+constexpr uint64_t KLASS_NAME = 0x10;
+constexpr uint64_t STR_LENGTH = 0x10, STR_CHARS = 0x14;
+constexpr uint64_t DV_READONLY = 0x18, DV_NUMBER = 0x20, DV_OBJECT = 0x28, DV_TYPE = 0x30, DV_SIZE = 0x34;
+constexpr uint64_t DV_HASH = 0x14;
+constexpr uint64_t TABLE_VALUES = 0x18, TABLE_OWNER = 0x38;
+constexpr uint64_t LIST_HEAD = 0x10, LIST_COUNT = 0x18;
+constexpr uint64_t NODE_LIST = 0x10, NODE_NEXT = 0x18, NODE_KEY = 0x28, NODE_VALUE = 0x30, NODE_SIZE = 0x38;
+constexpr uint64_t SCRIPT_GLOBALS = 0x28;
+constexpr uint64_t ENGINE_SCRIPT = 0x10;
+
+constexpr int32_t kMaxVariables = 2'000'000;   // sanity bound on the table size
+constexpr int32_t kMaxGlobals = 1 << 16;
+
+bool plausiblePtr(uint64_t p) { return p >= 0x10000 && p < 0x0000800000000000ULL && (p & 7) == 0; }
+
+std::vector<uint8_t> stringNeedle(const std::string& ascii) {
+    // System.String: int32 length, then UTF-16LE chars.
+    std::vector<uint8_t> out(4);
+    int32_t n = (int32_t)ascii.size();
+    std::memcpy(out.data(), &n, 4);
+    for (char c : ascii) { out.push_back((uint8_t)c); out.push_back(0); }
+    return out;
+}
+
+void appendUtf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) out.push_back((char)cp);
+    else if (cp < 0x800) { out.push_back((char)(0xC0 | (cp >> 6))); out.push_back((char)(0x80 | (cp & 0x3F))); }
+    else if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+std::string utf16ToUtf8(const uint16_t* s, size_t n) {
+    std::string out;
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t c = s[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (s[i + 1] - 0xDC00);
+            ++i;
+        }
+        appendUtf8(out, c);
     }
     return out;
 }
+
+// Splits regions into CHUNK-sized jobs so threads share big regions fairly.
+struct Job { uint64_t start, size; };
+std::vector<Job> makeJobs(const std::vector<Region>& regions, size_t overlap) {
+    std::vector<Job> jobs;
+    for (const auto& r : regions) {
+        for (uint64_t a = r.start; a < r.end; a += CHUNK) {
+            uint64_t n = std::min<uint64_t>(CHUNK + overlap, r.end - a);
+            jobs.push_back({ a, n });
+        }
+    }
+    return jobs;
+}
+
+template <class Fn>
+void runJobs(const std::vector<Job>& jobs, Fn&& perJob) {
+    std::atomic<size_t> next(0);
+    std::vector<std::thread> workers;
+    unsigned n = scanThreads();
+    for (unsigned t = 0; t < n; ++t) {
+        workers.emplace_back([&, t] {
+            std::vector<uint8_t> buf;
+            for (;;) {
+                size_t i = next.fetch_add(1);
+                if (i >= jobs.size()) break;
+                perJob(t, jobs[i], buf);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+}
+
 } // namespace
 
 Scanner::Scanner(ProcessMem& mem, ProgressFn progress)
@@ -35,282 +118,691 @@ Scanner::Scanner(ProcessMem& mem, ProgressFn progress)
 
 void Scanner::report(const std::string& msg) { if (progress_) progress_(msg); }
 
-static void scanRegionForNeedle(const ProcessMem& mem, const Region& r,
-                                 const std::vector<uint8_t>& needle,
-                                 std::vector<uint64_t>& out) {
-    std::vector<uint8_t> buf(CHUNK);
-    uint64_t base = r.start;
-    uint64_t remaining = r.size();
-    while (remaining > 0) {
-        size_t toRead = (size_t)std::min<uint64_t>(CHUNK, remaining);
-        buf.resize(toRead);
-        if (!mem.readInto(base, buf.data(), toRead)) break;
-        const uint8_t* hay = buf.data();
-        size_t haySize = toRead;
-        const uint8_t* ned = needle.data();
-        size_t nedSize = needle.size();
-        const uint8_t* p = hay;
-        while (haySize >= nedSize) {
-            const void* found = std::memchr(p, ned[0], haySize - nedSize + 1);
-            if (!found) break;
-            const uint8_t* q = (const uint8_t*)found;
-            if (std::memcmp(q, ned, nedSize) == 0) {
-                out.push_back(base + (q - hay));
-            }
-            size_t advance = (q - p) + 1;
-            p += advance;
-            haySize -= advance;
-        }
-        base += toRead;
-        remaining -= toRead;
-    }
-}
+// ---------------------------------------------------------------------------
+// Heap scans
 
-std::vector<uint64_t> Scanner::scanBytes(const std::vector<Region>& regions,
+std::vector<uint64_t> Scanner::scanNeedle(const std::vector<Region>& regions,
                                           const std::vector<uint8_t>& needle) {
-    std::vector<uint64_t> hits;
-    if (needle.empty()) return hits;
-
-    // Parallelize across regions
-    unsigned nThreads = std::max(1u, std::thread::hardware_concurrency());
-    std::vector<std::vector<uint64_t>> per(regions.size());
-    std::atomic<size_t> next(0);
-    std::vector<std::thread> workers;
-    for (unsigned t = 0; t < nThreads; ++t) {
-        workers.emplace_back([&]{
-            for (;;) {
-                size_t i = next.fetch_add(1);
-                if (i >= regions.size()) break;
-                scanRegionForNeedle(mem_, regions[i], needle, per[i]);
-            }
-        });
-    }
-    for (auto& w : workers) w.join();
-    for (auto& v : per) hits.insert(hits.end(), v.begin(), v.end());
-    return hits;
-}
-
-std::optional<std::string> Scanner::readCsharpString(uint64_t addr, int maxChars) const {
-    uint8_t hdr[20];
-    if (!mem_.readInto(addr, hdr, 20)) return std::nullopt;
-    int32_t length;
-    std::memcpy(&length, hdr + 16, 4);
-    if (length < 0 || length > maxChars) return std::nullopt;
-    std::vector<uint8_t> chars(length * 2);
-    if (!mem_.readInto(addr + 20, chars.data(), chars.size())) return std::nullopt;
-    // Convert UTF-16LE → UTF-8 (ASCII-only fast path; our keys are ASCII)
-    std::string out;
-    out.reserve(length);
-    for (int i = 0; i < length; ++i) {
-        uint16_t wc = chars[i*2] | (chars[i*2+1] << 8);
-        if (wc >= 0x20 && wc < 0x80) out.push_back((char)wc);
-        else return std::nullopt;  // keys are ASCII-only; bail
-    }
+    auto jobs = makeJobs(regions, needle.size() - 1);
+    std::vector<std::vector<uint64_t>> per(scanThreads());
+    runJobs(jobs, [&](unsigned t, const Job& j, std::vector<uint8_t>& buf) {
+        buf.resize(j.size);
+        if (!mem_.readInto(j.start, buf.data(), j.size)) return;
+        auto it = buf.begin();
+        std::boyer_moore_horspool_searcher search(needle.begin(), needle.end());
+        for (;;) {
+            auto [b, e] = search(it, buf.end());
+            if (b == buf.end()) break;
+            uint64_t at = j.start + (uint64_t)(b - buf.begin());
+            // Jobs overlap by needle-1 bytes; a hit in the overlap belongs to the next job.
+            if ((uint64_t)(b - buf.begin()) < CHUNK) per[t].push_back(at);
+            it = b + 1;
+        }
+    });
+    std::vector<uint64_t> out;
+    for (auto& v : per) out.insert(out.end(), v.begin(), v.end());
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 
-std::optional<uint64_t> Scanner::detectLuaNumberTypePtr() {
-    report("Detecting LuaNumber class pointer...");
-    auto wregions = mem_.writableRegions();
-    std::unordered_map<uint64_t, int> counts;
-    std::vector<uint8_t> buf(CHUNK);
-    size_t seen = 0;
-    const size_t seenCap = 200000;
+std::vector<uint64_t> Scanner::scanValues(const std::vector<Region>& regions,
+                                          std::vector<uint64_t> values) {
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    if (values.empty()) return {};
+    // A 2^22-bit filter in front of the binary search: almost every 8-byte word
+    // of the heap is rejected by one bit test.
+    constexpr uint64_t kBits = 1u << 22;
+    std::vector<uint64_t> bloom(kBits / 64, 0);
+    auto h = [](uint64_t v) { return ((v >> 3) * 0x9E3779B97F4A7C15ULL) >> (64 - 22); };
+    for (uint64_t v : values) { uint64_t b = h(v); bloom[b >> 6] |= 1ULL << (b & 63); }
+    const uint64_t lo = values.front(), hi = values.back();
 
-    for (const auto& r : wregions) {
-        if (seen > seenCap) break;
-        uint64_t base = r.start;
-        uint64_t remaining = r.size();
-        while (remaining > 0 && seen < seenCap) {
-            size_t toRead = (size_t)std::min<uint64_t>(CHUNK, remaining);
-            buf.resize(toRead);
-            if (!mem_.readInto(base, buf.data(), toRead)) break;
-            // Walk 8-byte aligned positions, offset >= 16 so we can read preceding type_ptr
-            for (size_t off = 16; off + 8 <= toRead; off += 8) {
-                double d;
-                std::memcpy(&d, buf.data() + off, 8);
-                if (!std::isfinite(d) || d == 0.0) continue;
-                if (std::fabs(d) > 1e6) continue;
-                double frac;
-                double ipart;
-                frac = std::modf(d, &ipart);
-                if (frac != 0.0) continue;
-                uint64_t tp;
-                std::memcpy(&tp, buf.data() + off - 16, 8);
-                if (tp < 0x100000 || tp > 0x0000800000000000ULL) continue;
-                counts[tp]++;
-                seen++;
-                if (seen >= seenCap) break;
+    auto jobs = makeJobs(regions, 0);
+    std::vector<std::vector<uint64_t>> per(scanThreads());
+    runJobs(jobs, [&](unsigned t, const Job& j, std::vector<uint8_t>& buf) {
+        buf.resize(j.size);
+        if (!mem_.readInto(j.start, buf.data(), j.size)) return;
+        size_t words = j.size / 8;
+        const uint8_t* p = buf.data();
+        for (size_t i = 0; i < words; ++i) {
+            uint64_t v;
+            std::memcpy(&v, p + i * 8, 8);
+            if (v < lo || v > hi) continue;
+            uint64_t b = h(v);
+            if (!(bloom[b >> 6] & (1ULL << (b & 63)))) continue;
+            if (std::binary_search(values.begin(), values.end(), v)) per[t].push_back(j.start + i * 8);
+        }
+    });
+    std::vector<uint64_t> out;
+    for (auto& v : per) out.insert(out.end(), v.begin(), v.end());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Object reads
+
+std::string Scanner::className(uint64_t obj) const {
+    uint64_t klass = 0, namePtr = 0;
+    if (!plausiblePtr(obj) || !mem_.readInto(obj + OBJ_KLASS, &klass, 8)) return {};
+    if (!plausiblePtr(klass) || !mem_.readInto(klass + KLASS_NAME, &namePtr, 8)) return {};
+    if (namePtr < 0x10000 || namePtr >= 0x0000800000000000ULL) return {};
+    char buf[64] = {};
+    if (!mem_.readInto(namePtr, buf, sizeof(buf) - 1)) return {};
+    buf[sizeof(buf) - 1] = 0;
+    for (char* c = buf; *c; ++c) if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7E) return {};
+    return buf;
+}
+
+bool Scanner::readDyn(uint64_t addr, DynRaw& out) const {
+    uint8_t b[DV_SIZE];
+    if (!plausiblePtr(addr) || !mem_.readInto(addr, b, sizeof(b))) return false;
+    std::memcpy(&out.klass, b + OBJ_KLASS, 8);
+    out.readOnly = b[DV_READONLY] != 0;
+    std::memcpy(&out.number, b + DV_NUMBER, 8);
+    std::memcpy(&out.object, b + DV_OBJECT, 8);
+    std::memcpy(&out.type, b + DV_TYPE, 4);
+    return true;
+}
+
+std::optional<std::string> Scanner::readString(uint64_t addr, int maxChars) const {
+    if (!plausiblePtr(addr)) return std::nullopt;
+    int32_t len = 0;
+    if (!mem_.readInto(addr + STR_LENGTH, &len, 4)) return std::nullopt;
+    if (len < 0 || len > maxChars) return std::nullopt;
+    std::vector<uint16_t> chars((size_t)len);
+    if (len && !mem_.readInto(addr + STR_CHARS, chars.data(), (size_t)len * 2)) return std::nullopt;
+    return utf16ToUtf8(chars.data(), chars.size());
+}
+
+VarValue Scanner::toValue(const DynRaw& d) {
+    VarValue v;
+    switch (d.type) {
+    case DT_Nil: case DT_Void: v.type = VarType::Nil; break;
+    case DT_Boolean: v.type = VarType::Bool; v.number = d.number != 0.0 ? 1.0 : 0.0; break;
+    case DT_Number: v.type = VarType::Number; v.number = d.number; break;
+    case DT_String: v.type = VarType::String; break;   // text filled in by the caller
+    default: v.type = VarType::Other; break;
+    }
+    return v;
+}
+
+// Walks a table's entries looking for a string key. Used on the globals table
+// (a few hundred entries), never on the big Variable table.
+std::optional<uint64_t> Scanner::findKeyInTable(uint64_t table, const std::string& key, uint64_t* nodeOut) {
+    uint64_t list = 0, head = 0;
+    int32_t count = 0;
+    if (!mem_.readInto(table + TABLE_VALUES, &list, 8) || !plausiblePtr(list)) return std::nullopt;
+    if (!mem_.readInto(list + LIST_HEAD, &head, 8) || !mem_.readInto(list + LIST_COUNT, &count, 4)) return std::nullopt;
+    if (count <= 0 || count > kMaxGlobals) return std::nullopt;
+    uint64_t node = head;
+    for (int32_t i = 0; i < count && plausiblePtr(node); ++i) {
+        uint64_t n[NODE_SIZE / 8];
+        if (!mem_.readInto(node, n, sizeof(n))) return std::nullopt;
+        DynRaw k, v;
+        if (readDyn(n[NODE_KEY / 8], k) && k.type == DT_String) {
+            auto s = readString(k.object, (int)key.size());
+            if (s && *s == key && readDyn(n[NODE_VALUE / 8], v)) {
+                if (nodeOut) *nodeOut = node;
+                if (v.type != DT_Table) return std::nullopt;
+                return v.object;
             }
-            base += toRead;
-            remaining -= toRead;
         }
+        node = n[NODE_NEXT / 8];
+        if (node == head) break;
     }
-    if (counts.empty()) return std::nullopt;
-    auto it = std::max_element(counts.begin(), counts.end(),
-                               [](const auto& a, const auto& b){ return a.second < b.second; });
-    return it->first;
+    return std::nullopt;
 }
 
-static bool hasKnownPrefix(const std::string& s) {
-    for (const char* p : kPrefixes) {
-        size_t plen = std::strlen(p);
-        if (s.size() >= plen && s.compare(0, plen, p) == 0) return true;
+// ---------------------------------------------------------------------------
+// Locating the table
+
+// The anchor that never moves: VeinsRuntimeManager's static field `_lua`.
+// IL2CPP keeps a class's static fields in one block that lives as long as the
+// process; Il2CppClass points at it. The class is found by its name, which
+// the class struct points into the metadata file's string table.
+uint64_t Scanner::findStaticRoot(const std::vector<Region>& writable) {
+    std::vector<Region> meta, readable;
+    for (const auto& r : mem_.readableRegions()) {
+        if (r.path.rfind("/dev/", 0) == 0) continue;
+        readable.push_back(r);
+        if (r.path.find("global-metadata.dat") != std::string::npos) meta.push_back(r);
     }
-    return false;
+    const std::string cls = "VeinsRuntimeManager";
+    std::vector<uint8_t> needle(1, 0);
+    needle.insert(needle.end(), cls.begin(), cls.end());
+    needle.push_back(0);
+    auto hits = scanNeedle(meta.empty() ? readable : meta, needle);
+    if (hits.empty() && !meta.empty()) hits = scanNeedle(readable, needle);
+    std::vector<uint64_t> names;
+    for (uint64_t h : hits) names.push_back(h + 1);
+    if (names.empty()) return 0;
+
+    for (uint64_t p : scanValues(writable, names)) {
+        uint64_t klass = p - KLASS_NAME;
+        uint64_t fields[0x140 / 8];
+        if (!mem_.readInto(klass, fields, sizeof(fields))) continue;
+        for (uint64_t f : fields) {
+            if (!plausiblePtr(f)) continue;
+            uint64_t slots[0x80 / 8];
+            if (!mem_.readInto(f, slots, sizeof(slots))) continue;
+            for (int i = 0; i < 0x80 / 8; ++i)
+                if (plausiblePtr(slots[i]) && className(slots[i]) == "LuaEngine") return f + (uint64_t)i * 8;
+        }
+    }
+    return 0;
 }
 
-std::unordered_map<std::string, VariableEntry>
-Scanner::enumerate(uint64_t luaNumberTypePtr) {
-    auto wregions = mem_.writableRegions();
+bool Scanner::locate() {
+    mem_.refreshRegions();
+    // The managed heap is anonymous memory. Device mappings (the GPU driver's)
+    // are skipped: reading them is slow and pointless.
+    std::vector<Region> regions;
+    for (const auto& r : mem_.writableRegions())
+        if (r.path.rfind("/dev/", 0) != 0) regions.push_back(r);
 
-    // Single pass approach:
-    //   Pass 1 over writable memory: for each 8-byte position P,
-    //     if mem[P:P+8] == luaNumberTypePtr → P is a LuaNumber object address.
-    //   Collect set S of LuaNumber addrs.
-    //   Pass 2 over writable memory: for each 8-byte position P,
-    //     if mem[P:P+8] ∈ S → P is a dict value slot.
-    //     Read mem[P-8:P] as key_ptr, resolve to a string, keep if prefix matches.
-    //
-    // Both passes parallelized across regions.
-
-    report("Finding LuaNumber objects...");
-    std::vector<uint64_t> luaNumberAddrs;
-    {
-        std::mutex mtx;
-        unsigned nThreads = std::max(1u, std::thread::hardware_concurrency());
-        std::atomic<size_t> next(0);
-        std::vector<std::thread> workers;
-        std::vector<std::vector<uint64_t>> per(wregions.size());
-        for (unsigned t = 0; t < nThreads; ++t) {
-            workers.emplace_back([&]{
-                std::vector<uint8_t> buf(CHUNK);
-                for (;;) {
-                    size_t i = next.fetch_add(1);
-                    if (i >= wregions.size()) break;
-                    const auto& r = wregions[i];
-                    uint64_t base = r.start;
-                    uint64_t remaining = r.size();
-                    auto& local = per[i];
-                    while (remaining > 0) {
-                        size_t toRead = (size_t)std::min<uint64_t>(CHUNK, remaining);
-                        buf.resize(toRead);
-                        if (!mem_.readInto(base, buf.data(), toRead)) break;
-                        size_t aligned = toRead & ~(size_t)7;
-                        for (size_t off = 0; off < aligned; off += 8) {
-                            uint64_t v;
-                            std::memcpy(&v, buf.data() + off, 8);
-                            if (v == luaNumberTypePtr) local.push_back(base + off);
-                        }
-                        base += toRead;
-                        remaining -= toRead;
-                    }
-                }
-            });
+    Anchors a;
+    report("Looking for the game's Lua engine...");
+    a.root = findStaticRoot(regions);
+    if (a.root) {
+        // Straight down the live chain: engine -> script -> globals -> Variable.
+        std::string why;
+        if (!followChain(a, why)) {
+            report("The Lua engine isn't ready yet (" + why + "). Is the game past the main menu?");
+            return false;
         }
-        for (auto& w : workers) w.join();
-        for (auto& v : per) luaNumberAddrs.insert(luaNumberAddrs.end(), v.begin(), v.end());
+    } else {
+        // Fallback for a game build whose class layout differs: find the
+        // globals' "Variable" entry by its key string. A table found this way
+        // could belong to a Lua engine the game has just replaced; refresh()
+        // notices when that one dies and the next locate() finds the new one.
+        report("Looking for the Lua Variable table...");
+        std::vector<uint64_t> strs;
+        for (uint64_t hit : scanNeedle(regions, stringNeedle("Variable")))
+            if (hit >= STR_LENGTH && ((hit - STR_LENGTH) & 7) == 0) strs.push_back(hit - STR_LENGTH);
+        if (strs.empty()) { report("No Lua state found. Is the game past the main menu?"); return false; }
+        report("Checking " + std::to_string(strs.size()) + " candidate keys...");
+
+        struct Cand { uint64_t table, varNode, script, globals; int32_t count; };
+        std::vector<Cand> cands;
+        std::unordered_set<uint64_t> strSet(strs.begin(), strs.end());
+        std::unordered_set<uint64_t> seenNodes;
+        // Dictionary entries keyed by one of them: {hash, next, key, node}.
+        for (uint64_t p : scanValues(regions, strs)) {
+            uint64_t node = 0;
+            if (!mem_.readInto(p + 8, &node, 8) || !plausiblePtr(node) || !seenNodes.insert(node).second) continue;
+            uint64_t n[NODE_SIZE / 8];
+            if (!mem_.readInto(node, n, sizeof(n))) continue;
+            DynRaw k, v;
+            if (!readDyn(n[NODE_KEY / 8], k) || k.type != DT_String) continue;
+            if (!strSet.count(k.object)) { auto s = readString(k.object, 8); if (!s || *s != "Variable") continue; }
+            if (!readDyn(n[NODE_VALUE / 8], v) || v.type != DT_Table || !plausiblePtr(v.object)) continue;
+            // The table's owner script must hold this node in its globals.
+            Cand c{ v.object, node, 0, 0, 0 };
+            uint64_t list = 0, gvalues = 0;
+            if (!mem_.readInto(c.table + TABLE_OWNER, &c.script, 8) || !plausiblePtr(c.script)) continue;
+            if (!mem_.readInto(c.script + SCRIPT_GLOBALS, &c.globals, 8) || !plausiblePtr(c.globals)) continue;
+            if (!mem_.readInto(c.globals + TABLE_VALUES, &gvalues, 8) || gvalues != n[NODE_LIST / 8]) continue;
+            if (!mem_.readInto(c.table + TABLE_VALUES, &list, 8) || !mem_.readInto(list + LIST_COUNT, &c.count, 4)) continue;
+            if (c.count <= 0 || c.count > kMaxVariables) continue;
+            if (className(c.table) != "Table" || className(c.script) != "Script") continue;
+            cands.push_back(c);
+        }
+        if (cands.empty()) { report("No Lua Variable table found. Is the game past the main menu?"); return false; }
+        auto best = *std::max_element(cands.begin(), cands.end(),
+                                      [](const Cand& x, const Cand& y) { return x.count < y.count; });
+        a.table = best.table;
+        a.script = best.script;
+        a.globals = best.globals;
+        a.varNode = best.varNode;
     }
-    std::unordered_set<uint64_t> luaNumberSet(luaNumberAddrs.begin(), luaNumberAddrs.end());
-    report("Found " + std::to_string(luaNumberSet.size()) + " LuaNumber object candidates.");
 
-    // Pass 2: find dict value slots that point to a LuaNumber object.
-    report("Scanning for dict entries...");
-    // Each candidate: (keyPtr, valueSlotAddr). The value slot is the address
-    // *of the pointer* that points to the LuaNumber — stable across value
-    // changes; the LuaNumber pointer itself isn't.
-    std::vector<std::pair<uint64_t, uint64_t>> candidates;
+    std::vector<Var> vars;
+    std::string why;
+    report("Reading variable names...");
+    if (!rebuildFrom(a.table, a, vars, why)) { report("Variable table unreadable: " + why); return false; }
+
+    size_t n = vars.size();
     {
-        std::mutex mtx;
-        unsigned nThreads = std::max(1u, std::thread::hardware_concurrency());
-        std::atomic<size_t> next(0);
-        std::vector<std::thread> workers;
-        for (unsigned t = 0; t < nThreads; ++t) {
-            workers.emplace_back([&]{
-                std::vector<uint8_t> buf(CHUNK);
-                std::vector<std::pair<uint64_t,uint64_t>> local;
-                for (;;) {
-                    size_t i = next.fetch_add(1);
-                    if (i >= wregions.size()) break;
-                    const auto& r = wregions[i];
-                    uint64_t base = r.start;
-                    uint64_t remaining = r.size();
-                    while (remaining > 0) {
-                        size_t toRead = (size_t)std::min<uint64_t>(CHUNK, remaining);
-                        buf.resize(toRead);
-                        if (!mem_.readInto(base, buf.data(), toRead)) break;
-                        size_t aligned = toRead & ~(size_t)7;
-                        for (size_t off = 8; off + 8 <= aligned; off += 8) {
-                            uint64_t v;
-                            std::memcpy(&v, buf.data() + off, 8);
-                            if (!luaNumberSet.count(v)) continue;
-                            uint64_t k;
-                            std::memcpy(&k, buf.data() + off - 8, 8);
-                            if (k < 0x100000 || k > 0x0000800000000000ULL) continue;
-                            uint64_t valueSlotAddr = base + off;  // where v is stored
-                            local.emplace_back(k, valueSlotAddr);
-                        }
-                        base += toRead;
-                        remaining -= toRead;
-                    }
-                }
-                std::lock_guard<std::mutex> g(mtx);
-                candidates.insert(candidates.end(), local.begin(), local.end());
-            });
-        }
-        for (auto& w : workers) w.join();
+        std::lock_guard<std::mutex> g(mtx_);
+        a_ = a;
+        vars_ = std::move(vars);
+        reindex();
+        ++generation_;
+        located_ = true;
+        lastEvent_.clear();
+        if (refreshLocked() == Health::Lost) { report("The variable table changed while being read; try again."); return false; }
     }
-    report("Found " + std::to_string(candidates.size()) + " candidate dict entries.");
+    report("Found " + std::to_string(n) + " variables" + (a.root ? "." : " (without the engine anchor)."));
+    return true;
+}
 
-    // Resolve each candidate's key string. The key_ptr may point to:
-    //   (a) a System.String directly (length at +16, chars at +20)
-    //   (b) a LuaString wrapper (has Text pointer at +16 → System.String)
-    // Cache resolutions by key_ptr; it's common to see the same key many times.
-    std::unordered_map<std::string, VariableEntry> out;
-    std::unordered_map<uint64_t, std::optional<std::string>> keyCache;
+// Reads every entry of a Variable table into `vars`, sorted by name.
+bool Scanner::rebuildFrom(uint64_t table, Anchors& a, std::vector<Var>& vars, std::string& why) {
+    uint64_t klass = 0, list = 0, head = 0;
+    int32_t count = 0;
+    if (!mem_.readInto(table + OBJ_KLASS, &klass, 8) || !mem_.readInto(table + TABLE_VALUES, &list, 8)
+        || !plausiblePtr(list) || !mem_.readInto(list + LIST_HEAD, &head, 8)
+        || !mem_.readInto(list + LIST_COUNT, &count, 4)) { why = "table unreadable"; return false; }
+    if (count < 0 || count > kMaxVariables) { why = "implausible entry count"; return false; }
 
-    auto resolveKey = [&](uint64_t keyPtr) -> std::optional<std::string> {
-        auto it = keyCache.find(keyPtr);
-        if (it != keyCache.end()) return it->second;
-        // Try as System.String first
-        auto direct = readCsharpString(keyPtr);
-        if (direct && hasKnownPrefix(*direct)) { keyCache[keyPtr] = direct; return direct; }
-        // Try LuaString wrapper: read ptr at keyPtr+16
-        uint64_t inner;
-        if (mem_.readInto(keyPtr + 16, &inner, 8) && inner >= 0x1000 && inner < 0x0000800000000000ULL) {
-            auto via = readCsharpString(inner);
-            if (via && hasKnownPrefix(*via)) { keyCache[keyPtr] = via; return via; }
+    std::vector<Var> out;
+    out.reserve((size_t)count);
+    std::unordered_map<uint64_t, int> nodeKlasses;
+    uint64_t node = head;
+    for (int32_t i = 0; i < count; ++i) {
+        uint64_t n[NODE_SIZE / 8];
+        if (!plausiblePtr(node) || !mem_.readInto(node, n, sizeof(n))) { why = "broken entry list"; return false; }
+        if (n[NODE_LIST / 8] != list) { why = "entry list changed while reading"; return false; }
+        nodeKlasses[n[0]]++;
+        Var v;
+        v.node = node;
+        v.keyDv = n[NODE_KEY / 8];
+        v.valueDv = n[NODE_VALUE / 8];
+        out.push_back(std::move(v));
+        node = n[NODE_NEXT / 8];
+        if (node == head) break;
+    }
+
+    // Keys: DynValue -> System.String, batched.
+    std::vector<DynRaw> keys(out.size());
+    std::vector<std::array<uint8_t, DV_SIZE>> raw(out.size());
+    std::vector<ProcessMem::ReadReq> reqs;
+    reqs.reserve(out.size());
+    for (size_t i = 0; i < out.size(); ++i) reqs.push_back({ out[i].keyDv, raw[i].data(), DV_SIZE });
+    auto ok = mem_.readMany(reqs);
+    std::unordered_map<uint64_t, int> dynKlasses;
+    std::vector<Var> named;
+    named.reserve(out.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (!ok[i]) continue;
+        DynRaw k;
+        std::memcpy(&k.klass, raw[i].data(), 8);
+        std::memcpy(&k.object, raw[i].data() + DV_OBJECT, 8);
+        std::memcpy(&k.type, raw[i].data() + DV_TYPE, 4);
+        if (k.type != DT_String) continue;   // the game only uses string keys here
+        dynKlasses[k.klass]++;
+        auto name = readString(k.object, 512);
+        if (!name || name->empty()) continue;
+        out[i].keyStr = k.object;
+        out[i].name = std::move(*name);
+        named.push_back(std::move(out[i]));
+    }
+    if (named.empty()) { why = "no named entries"; return false; }
+    std::sort(named.begin(), named.end(), [](const Var& x, const Var& y) { return x.name < y.name; });
+
+    auto majority = [](const std::unordered_map<uint64_t, int>& m) {
+        uint64_t best = 0; int n = -1;
+        for (auto& [k, c] : m) if (c > n) { best = k; n = c; }
+        return best;
+    };
+    a.table = table;
+    a.list = list;
+    a.count = count;
+    a.tableKlass = klass;
+    a.nodeKlass = majority(nodeKlasses);
+    a.dynKlass = majority(dynKlasses);
+    vars = std::move(named);
+    return true;
+}
+
+void Scanner::reindex() {
+    index_.clear();
+    index_.reserve(vars_.size());
+    for (size_t i = 0; i < vars_.size(); ++i) index_[vars_[i].name] = i;
+}
+
+// ---------------------------------------------------------------------------
+// Keeping in step with the game
+
+// Checks every link from the static anchor down to the Variable table. If the
+// game swapped any of them (a new engine, script, or Variable table), follows
+// the new chain and re-reads the variables by name. Returns false only when the
+// chain is broken beyond repair.
+bool Scanner::followChain(Anchors& a, std::string& why) {
+    Anchors n = a;
+    if (a.root) {
+        if (!mem_.readInto(a.root, &n.engine, 8) || !plausiblePtr(n.engine)) { why = "Lua engine gone"; return false; }
+    }
+    if (n.engine) {
+        if (!mem_.readInto(n.engine + ENGINE_SCRIPT, &n.script, 8) || !plausiblePtr(n.script)) { why = "Lua script gone"; return false; }
+        if ((n.engine != a.engine || n.script != a.script)
+            && (className(n.engine) != "LuaEngine" || className(n.script) != "Script")) { why = "Lua engine not ready"; return false; }
+    }
+    if (!mem_.readInto(n.script + SCRIPT_GLOBALS, &n.globals, 8) || !plausiblePtr(n.globals)) { why = "Lua globals gone"; return false; }
+
+    // Is the globals' "Variable" node (still) pointing at our table?
+    uint64_t table = 0;
+    bool fast = false;
+    if (n.globals == a.globals && n.varNode) {
+        uint64_t nd[NODE_SIZE / 8];
+        uint64_t gvalues = 0;
+        DynRaw v;
+        if (mem_.readInto(n.varNode, nd, sizeof(nd)) && mem_.readInto(n.globals + TABLE_VALUES, &gvalues, 8)
+            && nd[NODE_LIST / 8] == gvalues && readDyn(nd[NODE_VALUE / 8], v) && v.type == DT_Table) {
+            table = v.object;
+            fast = true;
         }
-        keyCache[keyPtr] = std::nullopt;
-        return std::nullopt;
+    }
+    if (!fast) {
+        auto t = findKeyInTable(n.globals, "Variable", &n.varNode);
+        if (!t) { why = "no Variable table in the Lua globals"; return false; }
+        table = *t;
+    }
+    n.table = table;
+    a = n;
+    return true;
+}
+
+Scanner::Health Scanner::refresh() {
+    std::lock_guard<std::mutex> g(mtx_);
+    return refreshLocked();
+}
+
+Scanner::Health Scanner::refreshLocked() {
+    if (!located_) return Health::Lost;
+    Health health = Health::Ok;
+    lastEvent_.clear();
+
+    Anchors chain = a_;
+    std::string why;
+    if (!followChain(chain, why)) { located_ = false; lastEvent_ = "lost the Lua state: " + why; return Health::Lost; }
+
+    // Rebuild by name when the table itself or its shape changed.
+    auto rebuild = [&](const std::string& reason) -> bool {
+        std::vector<Var> vars;
+        std::string err;
+        Anchors next = chain;
+        if (!rebuildFrom(chain.table, next, vars, err)) {
+            // Mid-update reads can tear; one retry, then give up for this tick.
+            if (!rebuildFrom(chain.table, next, vars, err)) { lastEvent_ = "re-reading failed: " + err; return false; }
+        }
+        bool sameNames = vars.size() == vars_.size()
+            && std::equal(vars.begin(), vars.end(), vars_.begin(), [](const Var& x, const Var& y) { return x.name == y.name; });
+        a_ = next;
+        chain = next;
+        vars_ = std::move(vars);
+        reindex();
+        if (!sameNames) ++generation_;
+        lastEvent_ = reason;
+        health = Health::Rebuilt;
+        return true;
     };
 
-    for (auto& [keyPtr, valueSlotAddr] : candidates) {
-        auto name = resolveKey(keyPtr);
-        if (!name) continue;
-        if (out.find(*name) != out.end()) continue;
-        VariableEntry e;
-        e.name = *name;
-        e.valueSlotAddr = valueSlotAddr;
-        out[*name] = e;
+    uint64_t list = 0, klass = 0;
+    int32_t count = 0;
+    bool readable = mem_.readInto(chain.table + OBJ_KLASS, &klass, 8) && mem_.readInto(chain.table + TABLE_VALUES, &list, 8)
+                    && plausiblePtr(list) && mem_.readInto(list + LIST_COUNT, &count, 4);
+    if (!readable || klass != a_.tableKlass) { located_ = false; lastEvent_ = "Variable table unreadable"; return Health::Lost; }
+
+    // If the table moved and can't be re-read yet (the game is mid-rebuild),
+    // report Lost: the cached entries point at the old table, and nothing may
+    // be read from or written to them until locate() has run again.
+    auto lose = [&]() { located_ = false; return Health::Lost; };
+    if (chain.engine != a_.engine || chain.script != a_.script)
+        { if (!rebuild("the game restarted its Lua engine; re-read every variable by name")) return lose(); }
+    else if (chain.table != a_.table)
+        { if (!rebuild("the game replaced its Variable table; re-read every variable by name")) return lose(); }
+    else if (list != a_.list || count != a_.count)
+        { if (!rebuild("variables were added or removed; re-read the table")) return lose(); }
+    else {
+        a_.globals = chain.globals;
+        a_.varNode = chain.varNode;
     }
-    report("Discovered " + std::to_string(out.size()) + " live numeric variables.");
+
+    // Per-entry check plus the value pointers, in one batched read.
+    for (int pass = 0; pass < 2; ++pass) {
+        struct NodeRaw { uint64_t list, next, prev, key, value; };
+        std::vector<NodeRaw> nodes(vars_.size());
+        std::vector<ProcessMem::ReadReq> reqs;
+        reqs.reserve(vars_.size());
+        for (size_t i = 0; i < vars_.size(); ++i) reqs.push_back({ vars_[i].node + NODE_LIST, &nodes[i], sizeof(NodeRaw) });
+        auto ok = mem_.readMany(reqs);
+        bool stale = false;
+        for (size_t i = 0; i < vars_.size() && !stale; ++i) {
+            auto& v = vars_[i];
+            if (!ok[i] || nodes[i].list != a_.list) { stale = true; break; }
+            if (nodes[i].key != v.keyDv) {
+                // Every set makes a new key DynValue; it must still spell the same name.
+                DynRaw k;
+                if (!readDyn(nodes[i].key, k) || k.type != DT_String) { stale = true; break; }
+                if (k.object != v.keyStr) {
+                    auto s = readString(k.object, 512);
+                    if (!s || *s != v.name) { stale = true; break; }
+                    v.keyStr = k.object;
+                }
+                v.keyDv = nodes[i].key;
+            }
+            v.valueDv = nodes[i].value;
+        }
+        if (!stale) break;
+        if (pass == 1 || !rebuild("an entry moved; re-read the table by name")) return lose();
+    }
+
+    // Values.
+    std::vector<std::array<uint8_t, DV_SIZE>> raw(vars_.size());
+    std::vector<ProcessMem::ReadReq> reqs;
+    reqs.reserve(vars_.size());
+    for (size_t i = 0; i < vars_.size(); ++i) reqs.push_back({ vars_[i].valueDv, raw[i].data(), DV_SIZE });
+    auto ok = mem_.readMany(reqs);
+    for (size_t i = 0; i < vars_.size(); ++i) {
+        auto& v = vars_[i];
+        if (!ok[i]) { v.value = VarValue{ VarType::Other }; continue; }
+        DynRaw d;
+        std::memcpy(&d.klass, raw[i].data(), 8);
+        d.readOnly = raw[i][DV_READONLY] != 0;
+        std::memcpy(&d.number, raw[i].data() + DV_NUMBER, 8);
+        std::memcpy(&d.object, raw[i].data() + DV_OBJECT, 8);
+        std::memcpy(&d.type, raw[i].data() + DV_TYPE, 4);
+        if (d.klass != a_.dynKlass) { v.value = VarValue{ VarType::Other }; continue; }
+        VarValue val = toValue(d);
+        if (val.type == VarType::String) {
+            auto it = strCache_.find(d.object);
+            if (it == strCache_.end()) {
+                auto s = readString(d.object);
+                it = strCache_.emplace(d.object, s.value_or(std::string())).first;
+            }
+            val.text = it->second;
+        }
+        v.readOnly = d.readOnly;
+        v.value = std::move(val);
+    }
+    if (strCache_.size() > 50000) strCache_.clear();
+    return health;
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+//
+// The game never changes a DynValue in place: every assignment stores a new
+// one in the table entry. But many entries point at objects that are not
+// theirs alone:
+//   - every `true` and `false` is one of two shared objects;
+//   - a value copied from another variable is shared with it;
+//   - a read-only value is a constant of a compiled Lua chunk (MoonSharp's
+//     bytecode holds it), e.g. the save's variable dump or `X = 5`.
+// Changing such an object in place would change the other variables, or the
+// constant (which the Story Kit's chunk cache runs again). So:
+//   - Bool and String: the entry is pointed at an existing read-only object
+//     that already holds the wanted value (for booleans, the shared true and
+//     false). Read-only objects stay alive as long as the bytecode, so the
+//     game's garbage collector (incremental, and blind to our writes) can't
+//     free one out from under the entry.
+//   - Number: written in place when the object is writable and no other
+//     variable uses it (the usual case once the game has done arithmetic on
+//     it); otherwise pointed at an existing read-only number with exactly
+//     that value; otherwise, if the object is a constant no other variable
+//     uses, written in place: right after loading a save every number is a
+//     constant of the save's dump, a chunk the game has already run.
+// Every write first re-checks the whole anchor chain, so it always lands in
+// the table the game is using right now.
+
+WriteResult Scanner::write(const std::string& name, const VarValue& want) {
+    std::lock_guard<std::mutex> g(mtx_);
+    WriteResult r;
+    if (refreshLocked() == Health::Lost) { r.message = "lost the game's Lua state; re-scanning"; return r; }
+    auto it = index_.find(name);
+    if (it == index_.end()) { r.message = "no variable " + name; return r; }
+    Var& v = vars_[it->second];
+    if (v.value.type != want.type) {
+        r.message = "type mismatch: " + name + " holds a " +
+            (v.value.type == VarType::Bool ? "true/false value" : v.value.type == VarType::Number ? "number" :
+             v.value.type == VarType::String ? "text value" : "value Wolkner can't edit");
+        return r;
+    }
+    if (v.value == want) { r.ok = true; r.message = "unchanged"; return r; }
+
+    std::unordered_map<uint64_t, int> refs;
+    for (const auto& x : vars_) refs[x.valueDv]++;
+
+    auto pointAt = [&](uint64_t dv) -> bool {
+        // Re-check the donor right before using it.
+        DynRaw d;
+        if (!readDyn(dv, d) || d.klass != a_.dynKlass || !d.readOnly) return false;
+        return mem_.write(v.node + NODE_VALUE, &dv, 8);
+    };
+    // The most shared read-only object holding the wanted value.
+    auto donor = [&](auto matches) -> uint64_t {
+        uint64_t best = 0; int bestRefs = 0;
+        for (const auto& x : vars_) {
+            if (!x.readOnly || x.valueDv == v.valueDv || !matches(x)) continue;
+            if (refs[x.valueDv] > bestRefs) { best = x.valueDv; bestRefs = refs[x.valueDv]; }
+        }
+        return best;
+    };
+
+    bool done = false;
+    if (want.type == VarType::Bool) {
+        uint64_t d = donor([&](const Var& x) { return x.value.type == VarType::Bool && x.value.number == want.number; });
+        if (!d) { r.message = "no existing " + formatValue(want) + " value to point at"; return r; }
+        done = pointAt(d);
+        r.message = "pointed at the game's shared " + formatValue(want);
+    } else if (want.type == VarType::String) {
+        uint64_t d = donor([&](const Var& x) { return x.value.type == VarType::String && x.value.text == want.text; });
+        if (!d) {
+            r.message = "Wolkner can only set text values the game already uses somewhere; \"" + want.text + "\" isn't one";
+            return r;
+        }
+        done = pointAt(d);
+        r.message = "pointed at an existing \"" + want.text + "\"";
+    } else if (want.type == VarType::Number) {
+        bool shared = refs[v.valueDv] > 1;
+        auto inPlace = [&]() {
+            int32_t noHash = -1;   // DynValue caches its hash code; drop it
+            return mem_.write(v.valueDv + DV_NUMBER, &want.number, 8) && mem_.write(v.valueDv + DV_HASH, &noHash, 4);
+        };
+        if (!v.readOnly && !shared) {
+            done = inPlace();
+            r.message = "written in place";
+        } else if (uint64_t d = donor([&](const Var& x) { return x.value.type == VarType::Number && x.value.number == want.number; })) {
+            done = pointAt(d);
+            r.message = "pointed at an existing " + formatValue(want);
+        } else if (!shared) {
+            done = inPlace();
+            r.message = "written into its constant";
+        } else {
+            r.message = "its value object is shared with " + std::to_string(refs[v.valueDv] - 1) +
+                        " other variable(s), so it can't be changed in place; change it in-game once, then edit again";
+            return r;
+        }
+    } else {
+        r.message = "this value can't be edited";
+        return r;
+    }
+    if (!done) { r.message = "write failed: " + mem_.lastError(); return r; }
+
+    // Read it back through the table.
+    refreshLocked();
+    auto it2 = index_.find(name);
+    if (it2 == index_.end() || vars_[it2->second].value != want) {
+        r.message = "the game overwrote the value right away";
+        return r;
+    }
+    r.ok = true;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Accessors
+
+bool Scanner::located() const { std::lock_guard<std::mutex> g(mtx_); return located_; }
+uint64_t Scanner::generation() const { std::lock_guard<std::mutex> g(mtx_); return generation_; }
+std::string Scanner::lastEvent() const { std::lock_guard<std::mutex> g(mtx_); return lastEvent_; }
+
+std::vector<std::string> Scanner::names() const {
+    std::lock_guard<std::mutex> g(mtx_);
+    std::vector<std::string> out;
+    out.reserve(vars_.size());
+    for (const auto& v : vars_) out.push_back(v.name);
     return out;
 }
 
-double Scanner::readValue(const VariableEntry& e) const {
-    // Two-hop read: value slot → current LuaNumber → double.
-    uint64_t luaPtr = 0;
-    if (!mem_.readInto(e.valueSlotAddr, &luaPtr, 8)) return std::nan("");
-    if (luaPtr < 0x10000) return std::nan("");
-    double d = 0.0;
-    if (!mem_.readInto(luaPtr + 16, &d, 8)) return std::nan("");
-    return d;
+std::vector<VarValue> Scanner::values() const {
+    std::lock_guard<std::mutex> g(mtx_);
+    std::vector<VarValue> out;
+    out.reserve(vars_.size());
+    for (const auto& v : vars_) out.push_back(v.value);
+    return out;
 }
 
-bool Scanner::writeValue(const VariableEntry& e, double v) {
-    uint64_t luaPtr = 0;
-    if (!mem_.readInto(e.valueSlotAddr, &luaPtr, 8)) return false;
-    if (luaPtr < 0x10000) return false;
-    return mem_.write(luaPtr + 16, &v, 8);
+std::optional<VarValue> Scanner::value(const std::string& name) const {
+    std::lock_guard<std::mutex> g(mtx_);
+    auto it = index_.find(name);
+    if (it == index_.end()) return std::nullopt;
+    return vars_[it->second].value;
+}
+
+std::string Scanner::describeAnchors() const {
+    std::lock_guard<std::mutex> g(mtx_);
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "root 0x%llx engine 0x%llx script 0x%llx globals 0x%llx table 0x%llx list 0x%llx count %d",
+                  (unsigned long long)a_.root, (unsigned long long)a_.engine, (unsigned long long)a_.script,
+                  (unsigned long long)a_.globals, (unsigned long long)a_.table, (unsigned long long)a_.list, a_.count);
+    return buf;
+}
+
+std::string Scanner::formatValue(const VarValue& v) {
+    switch (v.type) {
+    case VarType::Bool: return v.number != 0.0 ? "true" : "false";
+    case VarType::Number: {
+        if (std::isfinite(v.number) && v.number == std::trunc(v.number) && std::fabs(v.number) < 1e15) {
+            char b[32]; std::snprintf(b, sizeof(b), "%lld", (long long)v.number); return b;
+        }
+        char b[64]; std::snprintf(b, sizeof(b), "%.10g", v.number); return b;
+    }
+    case VarType::String: return v.text;
+    case VarType::Nil: return "nil";
+    default: return "?";
+    }
+}
+
+std::optional<VarValue> Scanner::parseValue(const std::string& text, VarType type) {
+    std::string t = text;
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+    size_t s = 0;
+    while (s < t.size() && (t[s] == ' ' || t[s] == '\t')) ++s;
+    t = t.substr(s);
+    VarValue v;
+    v.type = type;
+    if (type == VarType::Bool) {
+        std::string l;
+        for (char c : t) l.push_back((char)std::tolower((unsigned char)c));
+        if (l == "true" || l == "1" || l == "yes" || l == "on") v.number = 1.0;
+        else if (l == "false" || l == "0" || l == "no" || l == "off") v.number = 0.0;
+        else return std::nullopt;
+        return v;
+    }
+    if (type == VarType::Number) {
+        if (t.empty()) return std::nullopt;
+        char* end = nullptr;
+        double d = std::strtod(t.c_str(), &end);
+        if (!end || *end != '\0' || !std::isfinite(d)) return std::nullopt;
+        v.number = d;
+        return v;
+    }
+    if (type == VarType::String) { v.text = text; return v; }
+    return std::nullopt;
 }

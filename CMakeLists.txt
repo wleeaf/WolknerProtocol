@@ -35,3 +35,16 @@ if(WIN32)
     target_sources(wolknerprotocol PRIVATE resources/wolknerprotocol.rc)
     set_target_properties(wolknerprotocol PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
+
+# wolkner-cli: the scanner without the GUI (list, get, set, and a long-running
+# session that prints every re-anchoring). Handy for checking a new game build.
+add_executable(wolkner-cli
+    src/test_cli.cpp
+    src/ProcessMem.cpp
+    src/Scanner.cpp
+)
+find_package(Threads REQUIRED)
+target_link_libraries(wolkner-cli PRIVATE Threads::Threads)
+if(WIN32)
+    target_link_libraries(wolkner-cli PRIVATE psapi)
+endif()
