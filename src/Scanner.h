@@ -143,5 +143,6 @@ private:
     std::unordered_map<uint64_t, std::string> strCache_;  // string object -> text (string values)
     uint64_t generation_ = 0;
     bool located_ = false;
+    uint64_t rootSlot_ = 0;     // address of VeinsRuntimeManager._lua; never moves while the process lives
     std::string lastEvent_;
 };

@@ -27,7 +27,8 @@ enum : int32_t { DT_Nil = 0, DT_Void = 1, DT_Boolean = 2, DT_Number = 3, DT_Stri
 
 // Offsets, see Scanner.h.
 constexpr uint64_t OBJ_KLASS = 0x00;
-constexpr uint64_t KLASS_NAME = 0x10;
+constexpr uint64_t KLASS_NAME = 0x10, KLASS_STATIC_FIELDS = 0xB8;
+constexpr uint64_t VRM_STATIC_LUA = 0x40;     // VeinsRuntimeManager's static `_lua`
 constexpr uint64_t STR_LENGTH = 0x10, STR_CHARS = 0x14;
 constexpr uint64_t DV_READONLY = 0x18, DV_NUMBER = 0x20, DV_OBJECT = 0x28, DV_TYPE = 0x30, DV_SIZE = 0x34;
 constexpr uint64_t DV_HASH = 0x14;
@@ -280,10 +281,13 @@ uint64_t Scanner::findStaticRoot(const std::vector<Region>& writable) {
     for (uint64_t h : hits) names.push_back(h + 1);
     if (names.empty()) return 0;
 
+    uint64_t empty = 0;
     for (uint64_t p : scanValues(writable, names)) {
         uint64_t klass = p - KLASS_NAME;
         uint64_t fields[0x140 / 8];
         if (!mem_.readInto(klass, fields, sizeof(fields))) continue;
+        // Any static slot of the class that holds a LuaEngine: this doesn't
+        // depend on field offsets.
         for (uint64_t f : fields) {
             if (!plausiblePtr(f)) continue;
             uint64_t slots[0x80 / 8];
@@ -291,8 +295,16 @@ uint64_t Scanner::findStaticRoot(const std::vector<Region>& writable) {
             for (int i = 0; i < 0x80 / 8; ++i)
                 if (plausiblePtr(slots[i]) && className(slots[i]) == "LuaEngine") return f + (uint64_t)i * 8;
         }
+        // While the game swaps engines (loading a save, starting a campaign)
+        // `_lua` is briefly empty. The class is still the anchor: return the
+        // slot by its known offset so the caller waits for the new engine
+        // instead of falling back to a table of the engine being thrown away.
+        uint64_t statics = fields[KLASS_STATIC_FIELDS / 8], lua = 1, nodes = 0;
+        if (plausiblePtr(statics) && mem_.readInto(statics + VRM_STATIC_LUA, &lua, 8) && lua == 0
+            && mem_.readInto(statics, &nodes, 8) && plausiblePtr(nodes) && !className(nodes).empty())
+            empty = statics + VRM_STATIC_LUA;
     }
-    return 0;
+    return empty;
 }
 
 bool Scanner::locate() {
@@ -305,7 +317,11 @@ bool Scanner::locate() {
 
     Anchors a;
     report("Looking for the game's Lua engine...");
-    a.root = findStaticRoot(regions);
+    // The static slot never moves, so once found it is reused: re-attaching
+    // after the game swapped engines is then immediate.
+    a.root = rootSlot_ ? rootSlot_ : findStaticRoot(regions);
+    uint64_t engine = 0;
+    if (a.root && mem_.readInto(a.root, &engine, 8) && engine) rootSlot_ = a.root;   // seen holding an engine
     if (a.root) {
         // Straight down the live chain: engine -> script -> globals -> Variable.
         std::string why;
